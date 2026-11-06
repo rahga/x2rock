@@ -5,6 +5,8 @@
 - **Text is drawn by Skia** instead of femtovg. At a 100% display scale, as on a Windows
   desktop, femtovg's unhinted Roboto came out thin and soft; Skia's is crisp. Skia uses
   OpenGL or Vulkan on Linux and Direct3D 12 on Windows; the software fallback stays.
+  This build was run on a Windows desktop (2026-11-06), the first Windows run of the app;
+  touch on a Windows tablet is still untried.
 
 ## 0.1.0 (2026-11-02)
 
