@@ -852,6 +852,10 @@ The import has no `match` step, and `--dry-run` shows the records without keepin
    `positionInformation` (the chapter and a chapter-relative `offsetMillis`). The chapter plays as a
    track, then `playback:1 seek`. The speaker reports the position back to the service itself.
    `--from-start` starts over. `queue-item` on a book adds every chapter.
+   An album or playlist with `--track N` is enqueued whole and started at its Nth added row
+   (`Enqueued::nth`): `FirstTrackNumberEnqueued` + N − 1, kept within `NumTracksAdded`. Checked on
+   Guest TV, 2026-11-21: a Plex album appended behind three rows went in at 4-33 and `--track 3` played
+   row 6, its third track (issue #26).
 4. **Anything else** is enqueued with the service's cdudn, and a refusal falls back to the stream.
    A refusal is the whole sequence (add, point the group at the queue, seek, play): a row accepted
    and then refused at play is taken back out (`not_queue_material`). The fallback runs only in that
@@ -922,7 +926,12 @@ The table below is the measured state; these are the facts that do not fit a cel
 - **Plex.** Its SMAPI link methods are dead. Its SMAPI endpoint accepts any Plex account token
   (empty key). `link plex` runs Plex's own PIN flow (`plex.tv/api/v2/pins`, client id
   `x2rock-<hostname>`, revocable at plex.tv). Without Remote Access, that token searches but cannot
-  browse `root`. The household's token (import, or `--from-player`, read from an art URL's
+  browse `root` (`Server.ServiceUnknownError`, "Unexpected error."), though every library under it
+  browses. So a refused `root` is answered from the account's own servers (`plex::library_rows`):
+  `plex.tv/api/v2/resources` names them, each one's `/library/sections` its music libraries (`type`
+  `artist`), and each library is three rows, `{machine}:{section}:all:{artists|albums|playlists}`
+  (issue #25; reproduced and checked with a PIN token, home, 2026-11-21). Shared and absent servers are
+  not asked. The household's token (import, or `--from-player`, read from an art URL's
   `X-Plex-Token`) browses everything and dies on relink, so it is preferred. Plex on Sonos breaks if
   the Plex server's host runs a VPN: `publicAddressMatches: false` in `plex.tv/api/v2/resources` is
   the tell.
@@ -971,7 +980,7 @@ registration is what playback needs*. Rows describe the direct path. Dates are t
 | Radio Paradise | app-link | link (anonymous login) | browse only | as radio, with a registration | 2026-09-30, office |
 | Sonos Radio | device-link | import only (link handlers crash) | ✓; root from its `browse/v1` | as radio | 2026-10-11, home |
 | Saavn | device-link | link (Pro required) | ✓ | enqueue ✓ | 2026-10-11, home |
-| Plex | own PIN flow | PIN, or import | ✓ (root needs the household token) | enqueue ✓; Shuffle All as radio | 2026-10-12, home |
+| Plex | own PIN flow | PIN, or import | ✓ (a PIN token's root is its libraries) | enqueue ✓; Shuffle All as radio | 2026-10-12, home |
 | Bandcamp | device-link | link (household token refused) | ✓ (own collection) | enqueue ✓ | 2026-10-12, home |
 | Mixcloud | device-link | link | ✓ | enqueue ✓ (never `loadContent`) | 2026-10-11, home |
 | Audible | app-link | import | ✓ | resumes | 2026-10-06, home |

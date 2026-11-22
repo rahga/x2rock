@@ -227,6 +227,7 @@ async fn run(cli: Cli) -> Result<()> {
             ref title,
             ref kind,
             from_start,
+            track,
         } => {
             return content::run_play_item(
                 cli.ip,
@@ -237,6 +238,7 @@ async fn run(cli: Cli) -> Result<()> {
                 id,
                 title.as_ref(),
                 from_start,
+                track,
             )
             .await;
         }

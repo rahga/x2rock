@@ -281,6 +281,7 @@ async fn play_bookmark(
         &upnp,
         &bookmark.uri(),
         &bookmark.didl(cdudn),
+        None,
     )
     .await
 }
@@ -300,6 +301,7 @@ pub async fn run_play_item(
     id: &str,
     title: Option<&String>,
     from_start: bool,
+    track: Option<u32>,
 ) -> Result<()> {
     let (session, chosen, token) = connect_for_service(ip, household, room, service).await?;
     play_item(
@@ -311,6 +313,7 @@ pub async fn run_play_item(
         id,
         title.map(String::as_str).unwrap_or(id),
         from_start,
+        track,
     )
     .await
 }

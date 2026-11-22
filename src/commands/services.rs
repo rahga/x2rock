@@ -1210,6 +1210,7 @@ async fn act_on_row(
         &item.id,
         &item.title,
         false,
+        None,
     )
     .await
 }

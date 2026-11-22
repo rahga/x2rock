@@ -569,6 +569,11 @@ it there - and the speaker reports the new place back to the service as it plays
 app picks up where x2rock stopped. A book never started begins at its first chapter.
 `play-item … --kind audiobook --from-start` starts one over deliberately.
 
+An **album or playlist can start at one of its tracks**: `play-item -s <svc> --kind playlist
+<playlist-id> --track 3` queues the whole playlist and starts at its third track, as choosing a song
+inside a playlist does in the Sonos app. It counts within what was just added, never the queue's own
+positions, and a number past the end starts the last track added.
+
 ### Internet radio
 
 `x2rock stations` searches a community directory — [Radio Browser](https://www.radio-browser.info),

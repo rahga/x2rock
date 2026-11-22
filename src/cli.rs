@@ -627,6 +627,12 @@ pub enum Command {
         /// stops, as playing it anywhere would.
         #[arg(long)]
         from_start: bool,
+        /// Start at this track of an album or playlist, 1-based, with the rest
+        /// of it queued around it - choosing a song inside a playlist. Needs the
+        /// container's own id and --kind; a number past its end starts its last
+        /// track.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        track: Option<u32>,
     },
     /// Search the internet radio directory: stations from outside Sonos's
     /// catalogue entirely.
@@ -2040,6 +2046,28 @@ mod tests {
         // And the old flag spelling is gone rather than quietly meaning the
         // Control API with a stray positional.
         assert!(parse(&["raw", "--upnp", "AVTransport", "GetTransportInfo"]).is_err());
+    }
+
+    /// `--track` counts from 1, as the listings do: 0 names no track.
+    #[test]
+    fn play_item_takes_a_track_from_one() {
+        use clap::Parser;
+        let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once(&"x2rock").chain(args));
+        let track = |args: &[&str]| match parse(args).expect("valid").command {
+            Command::PlayItem { track, .. } => track,
+            _ => unreachable!(),
+        };
+        let base = [
+            "play-item",
+            "-s",
+            "Plex",
+            "--kind",
+            "playlist",
+            "m:63:1:playlist",
+        ];
+        assert_eq!(track(&base), None);
+        assert_eq!(track(&[&base[..], &["--track", "3"]].concat()), Some(3));
+        assert!(parse(&[&base[..], &["--track", "0"]].concat()).is_err());
     }
 
     /// One row, one action: `--play`, `--queue` and `--next` each name a row,

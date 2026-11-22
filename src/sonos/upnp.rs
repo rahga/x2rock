@@ -2624,6 +2624,13 @@ pub struct Enqueued {
 }
 
 impl Enqueued {
+    /// The queue position of the `n`th track added, 1-based, kept within what
+    /// was added: a number past the end starts the last track added, never one
+    /// that was queued before or after (issue #26).
+    pub fn nth(&self, n: u32) -> u32 {
+        self.first + n.clamp(1, self.added.max(1)) - 1
+    }
+
     fn parse(text: &str) -> Result<Self> {
         let doc = Document::parse(text).context("parsing AddURIToQueue response")?;
         let number = |tag| text_of(&doc, tag).and_then(|n| n.parse::<u32>().ok());
@@ -2854,6 +2861,25 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(bare.first, 2);
+    }
+
+    /// `play-item --track N` starts at the Nth row a playlist added, not at
+    /// queue position N, and never outside what it added (issue #26): a
+    /// two-track playlist behind three queued rows, the shape of the album
+    /// reply above.
+    #[test]
+    fn a_chosen_track_is_counted_within_what_was_added() {
+        let playlist = Enqueued {
+            first: 4,
+            added: 2,
+            length: 5,
+        };
+        assert_eq!(playlist.nth(1), 4);
+        assert_eq!(playlist.nth(2), 5);
+        // Past the end: the last track added, not the row after it.
+        assert_eq!(playlist.nth(9), 5);
+        // Never before the first: 0 is not a track.
+        assert_eq!(playlist.nth(0), 4);
     }
 
     #[test]

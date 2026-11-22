@@ -92,7 +92,21 @@ pub async fn play_item(
     id: &str,
     title: &str,
     from_start: bool,
+    // Start at this track of an album or playlist, 1-based, with the rest of it
+    // queued around it: choosing a song in a playlist (issue #26). `None` is the
+    // first.
+    track: Option<u32>,
 ) -> Result<()> {
+    if track.is_some() && !kind.is_some_and(bookmarks::container_holds_tracks) {
+        bail!(
+            "--track picks a track inside an album or a playlist, and {title:?} is {}. \
+             Pass the album's or playlist's own id and its --kind.",
+            match kind {
+                Some(k) => format!("{} {k}", article(k)),
+                None => "of no --kind".to_string(),
+            }
+        );
+    }
     // A container of containers is not queue material and is not a stream
     // either, so neither path fits: falling through would try to stream an
     // artist, which fails silently minutes later at IDLE.
@@ -107,7 +121,11 @@ pub async fn play_item(
     if !from_start && kind.is_some_and(is_resumable) {
         return play_resumed(session, room, service, token, id, title).await;
     }
-    play_one(session, room, service, token, kind, id, title).await
+    let how = match track {
+        Some(n) => Enqueue::PlayFrom(n),
+        None => Enqueue::Play,
+    };
+    play_one(session, room, service, token, kind, id, title, how).await
 }
 
 /// Whether a kind is something the service keeps the listener's place in, so
@@ -154,6 +172,7 @@ pub async fn play_resumed(
         Some("track"),
         &chapter,
         title,
+        Enqueue::Play,
     )
     .await?;
     if offset == 0 {
@@ -187,7 +206,9 @@ pub async fn play_resumed(
 }
 
 /// One playable leaf - a track, a stream, a radio program - by whichever route
-/// takes it: the queue, the room's own source, a stream, `loadContent`.
+/// takes it: the queue, the room's own source, a stream, `loadContent`. `how`
+/// is [`Enqueue::Play`], or [`Enqueue::PlayFrom`] to start a container further in.
+#[allow(clippy::too_many_arguments)]
 pub async fn play_one(
     session: &session::Session,
     room: Option<&str>,
@@ -196,6 +217,7 @@ pub async fn play_one(
     kind: Option<&str>,
     id: &str,
     title: &str,
+    how: Enqueue,
 ) -> Result<()> {
     // A stream is never queue material, and a service with no type in the
     // player's list has no cdudn to build - `SA_RINCONNone` is not an account.
@@ -214,19 +236,7 @@ pub async fn play_one(
     if !streamish && let Some(naming) = Naming::of(service, token) {
         let first = match program {
             true => play_radio(session, room, service, &naming, id, title).await,
-            false => {
-                enqueue_item(
-                    session,
-                    room,
-                    service,
-                    &naming,
-                    id,
-                    title,
-                    kind,
-                    Enqueue::Play,
-                )
-                .await
-            }
+            false => enqueue_item(session, room, service, &naming, id, title, kind, how).await,
         };
         match first {
             Ok(()) => return Ok(()),
@@ -373,27 +383,31 @@ pub async fn enqueue_item(
             bookmarks::service_didl(id, title, cdudn),
         ),
     };
-    if how != Enqueue::Play {
-        let next = how == Enqueue::Next;
-        let queued = upnp.add_to_queue(&uri, &didl, next).await?;
-        // Said only where it went in ahead of something: with the queue not the
-        // room's source, "next" appends (see `add_to_queue`), and calling an
-        // append "next" would promise an order nothing is playing.
-        let ahead = queued.first + queued.added <= queued.length;
-        let place = if next && ahead { "next, " } else { "" };
-        match queued.added {
-            1 => println!(
-                "{} — queued {title} {place}at {}",
-                target.name, queued.first
-            ),
-            n => println!(
-                "{} — queued {title} {place}at {}, {n} tracks",
-                target.name, queued.first
-            ),
+    let track = match how {
+        Enqueue::Play => None,
+        Enqueue::PlayFrom(n) => Some(n),
+        Enqueue::End | Enqueue::Next => {
+            let next = how == Enqueue::Next;
+            let queued = upnp.add_to_queue(&uri, &didl, next).await?;
+            // Said only where it went in ahead of something: with the queue not the
+            // room's source, "next" appends (see `add_to_queue`), and calling an
+            // append "next" would promise an order nothing is playing.
+            let ahead = queued.first + queued.added <= queued.length;
+            let place = if next && ahead { "next, " } else { "" };
+            match queued.added {
+                1 => println!(
+                    "{} — queued {title} {place}at {}",
+                    target.name, queued.first
+                ),
+                n => println!(
+                    "{} — queued {title} {place}at {}, {n} tracks",
+                    target.name, queued.first
+                ),
+            }
+            return Ok(());
         }
-        return Ok(());
-    }
-    enqueue_and_play(session, &target, &upnp, &uri, &didl).await?;
+    };
+    enqueue_and_play(session, &target, &upnp, &uri, &didl, track).await?;
     println!("{} — {title} on {}", target.name, service.name);
     Ok(())
 }
@@ -403,6 +417,9 @@ pub async fn enqueue_item(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Enqueue {
     Play,
+    /// Play Now, starting at the Nth track (1-based) of the album or playlist
+    /// added, rather than its first.
+    PlayFrom(u32),
     End,
     Next,
 }
@@ -425,9 +442,11 @@ pub async fn enqueue_and_play(
     upnp: &Upnp,
     uri: &str,
     didl: &str,
+    // The Nth of the tracks added to start at, 1-based; `None` is the first.
+    track: Option<u32>,
 ) -> Result<()> {
     let queued = upnp.add_to_queue(uri, didl, false).await?;
-    match start_queued(session, target, upnp, queued.first).await {
+    match start_queued(session, target, upnp, queued.nth(track.unwrap_or(1))).await {
         Ok(()) => Ok(()),
         // **The queue took it and then would not play it.** `AddURIToQueue` is
         // not the only way the player says "this is not queue material" - a
@@ -2026,6 +2045,7 @@ pub async fn replay_item(
         &r.id.object_id,
         &item.name,
         false,
+        None,
     )
     .await
 }

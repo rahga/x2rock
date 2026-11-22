@@ -520,6 +520,7 @@ impl Open {
             &item.id,
             &item.title,
             false,
+            None,
         )
         .await;
         // x2rock's play routes refresh and store a token without saying so.
