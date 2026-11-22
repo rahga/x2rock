@@ -204,9 +204,302 @@ pub fn redact_token(url: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// How long one of the account's own servers gets to answer for its libraries.
+/// A server on this LAN answers in a fraction of a second (0.18s, home,
+/// 2026-11-21); one that is off should not hold the listing for long.
+const SERVER_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// A music library on one of the account's own Plex servers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Library {
+    /// The server's `clientIdentifier`, the first part of every Plex SMAPI id.
+    pub machine: String,
+    pub server: String,
+    /// The library section's key, the second part.
+    pub key: String,
+    pub title: String,
+}
+
+/// One of the account's own servers, as `plex.tv/api/v2/resources` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Server {
+    machine: String,
+    name: String,
+    access_token: String,
+    /// Direct addresses, local first; never a relay.
+    uris: Vec<String>,
+}
+
+/// `root`'s rows when Plex refuses it: Artists, Albums and Playlists for each
+/// music library on the account's own servers.
+///
+/// Plex's SMAPI `root` refuses a token from Plex's own PIN sign-in on a server
+/// without Remote Access - `Server.ServiceUnknownError`, "Unexpected error." -
+/// while every library under it browses with the same token (issue #25;
+/// reproduced, home, 2026-11-21). The household's token browses `root`
+/// itself, and never comes here. The ids are the ones Plex's own SMAPI answers
+/// for, `{machine}:{section}:all:{artists|albums|playlists}`.
+///
+/// Only servers the account owns: a shared server is often unreachable from
+/// here, and waiting on it held the listing open for seconds. A server that is
+/// off (`presence` false) is not asked at all.
+pub async fn library_rows(token: &str) -> Result<Vec<super::smapi::Item>> {
+    let client = client_identifier();
+    let headers = [
+        ("Accept", "application/json"),
+        ("X-Plex-Token", token),
+        ("X-Plex-Client-Identifier", client.as_str()),
+        ("X-Plex-Product", "x2rock"),
+    ];
+    let (status, body) = http::get_with(
+        "https://plex.tv/api/v2/resources?includeHttps=1",
+        TIMEOUT,
+        &headers,
+    )
+    .await?;
+    if status != 200 {
+        bail!("plex.tv answered HTTP {status} for the account's servers");
+    }
+    let servers = parse_servers(&body)?;
+    let found =
+        futures_util::future::join_all(servers.iter().map(|s| libraries_on(s, &client))).await;
+    Ok(rows(&found.into_iter().flatten().collect::<Vec<_>>()))
+}
+
+/// The music libraries on `server`, from the first of its addresses to answer;
+/// none if it cannot be reached.
+async fn libraries_on(server: &Server, client: &str) -> Vec<Library> {
+    let headers = [
+        ("Accept", "application/json"),
+        ("X-Plex-Token", server.access_token.as_str()),
+        ("X-Plex-Client-Identifier", client),
+    ];
+    for uri in &server.uris {
+        let url = format!("{uri}/library/sections");
+        if let Ok((200, body)) = http::get_with(&url, SERVER_TIMEOUT, &headers).await
+            && let Ok(sections) = parse_sections(&body)
+        {
+            return sections
+                .into_iter()
+                .map(|(key, title)| Library {
+                    machine: server.machine.clone(),
+                    server: server.name.clone(),
+                    key,
+                    title,
+                })
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+/// The account's own, present servers out of a `resources` reply, each with
+/// its direct addresses, local ones first.
+fn parse_servers(body: &str) -> Result<Vec<Server>> {
+    let resources: serde_json::Value =
+        serde_json::from_str(body).context("plex.tv's list of servers is not JSON")?;
+    let list = resources
+        .as_array()
+        .ok_or_else(|| anyhow!("plex.tv's list of servers is not a list"))?;
+    Ok(list
+        .iter()
+        .filter(|r| {
+            r["provides"]
+                .as_str()
+                .is_some_and(|p| p.split(',').any(|p| p == "server"))
+                && r["owned"].as_bool() == Some(true)
+                && r["presence"].as_bool() != Some(false)
+        })
+        .filter_map(|r| {
+            let mut connections: Vec<&serde_json::Value> = r["connections"]
+                .as_array()?
+                .iter()
+                .filter(|c| c["relay"].as_bool() != Some(true))
+                .collect();
+            connections.sort_by_key(|c| c["local"].as_bool() != Some(true));
+            Some(Server {
+                machine: r["clientIdentifier"].as_str()?.to_string(),
+                name: r["name"].as_str().unwrap_or("Plex").to_string(),
+                access_token: r["accessToken"].as_str()?.to_string(),
+                uris: connections
+                    .iter()
+                    .filter_map(|c| c["uri"].as_str().map(str::to_string))
+                    .collect(),
+            })
+        })
+        .collect())
+}
+
+/// `(key, title)` of each music library in a server's `/library/sections`:
+/// those of `type` `artist`, which is what Plex calls a music library.
+fn parse_sections(body: &str) -> Result<Vec<(String, String)>> {
+    let sections: serde_json::Value =
+        serde_json::from_str(body).context("a Plex server's library list is not JSON")?;
+    Ok(sections["MediaContainer"]["Directory"]
+        .as_array()
+        .map(|dirs| {
+            dirs.iter()
+                .filter(|d| d["type"].as_str() == Some("artist"))
+                .filter_map(|d| {
+                    let key = match &d["key"] {
+                        serde_json::Value::String(k) => k.clone(),
+                        serde_json::Value::Number(n) => n.to_string(),
+                        _ => return None,
+                    };
+                    Some((key, d["title"].as_str().unwrap_or("Music").to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Three rows per library. With more than one library each row names its own,
+/// and its server too where two servers hold one of the same name.
+fn rows(libraries: &[Library]) -> Vec<super::smapi::Item> {
+    let several = libraries.len() > 1;
+    libraries
+        .iter()
+        .flat_map(|lib| {
+            let clash = libraries
+                .iter()
+                .any(|other| other.machine != lib.machine && other.title == lib.title);
+            let prefix = match (several, clash) {
+                (false, _) => String::new(),
+                (true, false) => format!("{} · ", lib.title),
+                (true, true) => format!("{} · {} · ", lib.server, lib.title),
+            };
+            [
+                ("artists", "Artists"),
+                ("albums", "Albums"),
+                ("playlists", "Playlists"),
+            ]
+            .map(|(part, name)| super::smapi::Item {
+                id: format!("{}:{}:all:{part}", lib.machine, lib.key),
+                title: format!("{prefix}{name}"),
+                item_type: "container".to_string(),
+                summary: None,
+                art_url: None,
+                container: true,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Captured off the owner's account (home, 2026-11-21), trimmed and
+    /// redacted: names, ids, addresses and the server's token replaced.
+    const RESOURCES: &str = include_str!("testdata/plex-resources.json");
+    /// The same server's `/library/sections`, trimmed to one movie, one TV and
+    /// the one music library.
+    const SECTIONS: &str = include_str!("testdata/plex-sections.json");
+
+    #[test]
+    fn an_owned_server_is_asked_at_its_direct_addresses_local_first() {
+        let servers = parse_servers(RESOURCES).unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(
+            servers[0].machine,
+            "0123456789abcdef0123456789abcdef01234567"
+        );
+        assert_eq!(servers[0].access_token, "REDACTED-SERVER-TOKEN");
+        // The relay is left out; the local address comes before the public one.
+        assert_eq!(
+            servers[0].uris,
+            [
+                "https://192-168-1-20.0123456789abcdef0123456789abcdef.plex.direct:32400",
+                "https://198-51-100-9.0123456789abcdef0123456789abcdef.plex.direct:32400",
+            ]
+        );
+    }
+
+    /// Synthetic: a shared server, one that is off, and a player, around one
+    /// owned server whose public address is listed before its local one.
+    #[test]
+    fn only_owned_present_servers_are_asked() {
+        let body = r#"[
+            {"provides":"server","owned":false,"presence":true,"clientIdentifier":"shared","name":"A friend's","accessToken":"t1",
+             "connections":[{"uri":"https://shared","local":true,"relay":false}]},
+            {"provides":"server","owned":true,"presence":false,"clientIdentifier":"off","name":"Off","accessToken":"t2",
+             "connections":[{"uri":"https://off","local":true,"relay":false}]},
+            {"provides":"player,pubsub-player","owned":true,"presence":true,"clientIdentifier":"phone","name":"Phone","accessToken":"t3",
+             "connections":[]},
+            {"provides":"server","owned":true,"presence":true,"clientIdentifier":"mine","name":"Mine","accessToken":"t4",
+             "connections":[{"uri":"https://public","local":false,"relay":false},{"uri":"https://local","local":true,"relay":false}]}
+        ]"#;
+        let servers = parse_servers(body).unwrap();
+        assert_eq!(
+            servers
+                .iter()
+                .map(|s| s.machine.as_str())
+                .collect::<Vec<_>>(),
+            ["mine"]
+        );
+        assert_eq!(servers[0].uris, ["https://local", "https://public"]);
+    }
+
+    #[test]
+    fn a_music_library_is_a_section_of_type_artist() {
+        assert_eq!(
+            parse_sections(SECTIONS).unwrap(),
+            [("63".to_string(), "Music".to_string())]
+        );
+    }
+
+    fn library(machine: &str, server: &str, key: &str, title: &str) -> Library {
+        Library {
+            machine: machine.into(),
+            server: server.into(),
+            key: key.into(),
+            title: title.into(),
+        }
+    }
+
+    /// The ids are the ones browsed with a PIN token on the owner's server
+    /// (2026-11-21): `{machine}:{section}:all:{artists|albums|playlists}`.
+    #[test]
+    fn one_library_is_three_plain_rows() {
+        let rows = rows(&[library("m", "Media Server", "63", "Music")]);
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| (r.id.as_str(), r.title.as_str(), r.opens()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("m:63:all:artists", "Artists", true),
+                ("m:63:all:albums", "Albums", true),
+                ("m:63:all:playlists", "Playlists", true),
+            ]
+        );
+    }
+
+    /// Synthetic: two libraries name themselves; two servers' "Music" name
+    /// their servers too, so no two rows read alike.
+    #[test]
+    fn several_libraries_say_whose_rows_are_whose() {
+        let titles = |libs: &[Library]| rows(libs).into_iter().map(|r| r.title).collect::<Vec<_>>();
+        assert_eq!(
+            titles(&[
+                library("m", "Home", "1", "Music"),
+                library("m", "Home", "2", "Audiobooks")
+            ])[..4],
+            [
+                "Music · Artists",
+                "Music · Albums",
+                "Music · Playlists",
+                "Audiobooks · Artists"
+            ]
+        );
+        let clash = titles(&[
+            library("a", "Home", "1", "Music"),
+            library("b", "Office", "1", "Music"),
+        ]);
+        assert_eq!(clash[0], "Home · Music · Artists");
+        assert_eq!(clash[3], "Office · Music · Artists");
+    }
 
     #[test]
     fn an_unclaimed_pin_parses_as_pending() {

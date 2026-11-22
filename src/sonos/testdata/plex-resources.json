@@ -1,0 +1,43 @@
+[
+  {
+    "name": "Media Server",
+    "product": "Plex Media Server",
+    "provides": "server",
+    "owned": true,
+    "presence": true,
+    "clientIdentifier": "0123456789abcdef0123456789abcdef01234567",
+    "accessToken": "REDACTED-SERVER-TOKEN",
+    "publicAddressMatches": true,
+    "relay": true,
+    "httpsRequired": false,
+    "connections": [
+      {
+        "protocol": "https",
+        "address": "192.168.1.20",
+        "port": 32400,
+        "uri": "https://192-168-1-20.0123456789abcdef0123456789abcdef.plex.direct:32400",
+        "local": true,
+        "relay": false,
+        "IPv6": false
+      },
+      {
+        "protocol": "https",
+        "address": "198.51.100.9",
+        "port": 32400,
+        "uri": "https://198-51-100-9.0123456789abcdef0123456789abcdef.plex.direct:32400",
+        "local": false,
+        "relay": false,
+        "IPv6": false
+      },
+      {
+        "protocol": "https",
+        "address": "203.0.113.7",
+        "port": 8443,
+        "uri": "https://203-0-113-7.0123456789abcdef0123456789abcdef.plex.direct:8443",
+        "local": false,
+        "relay": true,
+        "IPv6": false
+      }
+    ]
+  }
+]

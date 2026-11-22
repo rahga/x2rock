@@ -676,6 +676,22 @@ pub async fn metadata(
         return front_root(service, token, &uri, index, count, refreshed).await;
     }
     match get_metadata(service, token, id, index, count, refreshed).await {
+        // Plex refuses `root` to a token from its own PIN sign-in, and browses
+        // every library under it: the libraries are listed instead (issue #25).
+        // Its refusal stands if they cannot be read.
+        Err(e)
+            if Refused::of(&e).is_some()
+                && id == "root"
+                && service.id == super::plex::SERVICE_ID =>
+        {
+            match token.map(|t| super::plex::library_rows(&t.token)) {
+                Some(rows) => match rows.await {
+                    Ok(items) if !items.is_empty() => Ok(page(items, index, count)),
+                    _ => Err(e),
+                },
+                None => Err(e),
+            }
+        }
         // A shelf `getMetadata` will not open - Deezer's Recently played - is
         // answered from what the front page carries for it inline.
         Err(e) if Refused::of(&e).is_some() => {
