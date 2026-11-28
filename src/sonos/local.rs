@@ -274,7 +274,7 @@ impl Connection {
             .map_err(|e| Unreachable::error(format!("connecting to player at {ip}:{PORT}: {e}")))?;
         let (sink, stream) = socket.split();
 
-        let inner = Arc::new(Inner::new(ip, sink));
+        let inner = Arc::new(Inner::new(ip, Some(sink)));
         tokio::spawn(read_loop(inner.clone(), stream));
         tokio::spawn(keepalive(inner.clone()));
         Ok(Self { inner })
@@ -282,19 +282,11 @@ impl Connection {
 
     #[doc(hidden)]
     pub fn dummy(ip: IpAddr) -> Self {
-        let (events, _) = broadcast::channel(256);
-        let inner = Arc::new(Inner {
-            ip,
-            sink: tokio::sync::Mutex::new(None),
-            pending: Mutex::new(Pending::default()),
-            events,
-            next_id: AtomicU64::new(1),
-            household_id: Mutex::new(Some("Sonos_dummy".into())),
-            last_rx: Mutex::new(Instant::now()),
-            alive: AtomicBool::new(true),
-            shutdown: Notify::new(),
-        });
-        Self { inner }
+        let mut inner = Inner::new(ip, None);
+        *inner.household_id.get_mut().unwrap() = Some("Sonos_dummy".into());
+        Self {
+            inner: Arc::new(inner),
+        }
     }
 
     pub fn ip(&self) -> IpAddr {
@@ -440,11 +432,12 @@ impl Connection {
 impl Inner {
     /// A fresh connection's state around its write half: nothing pending,
     /// alive, and heard from just now.
-    fn new(ip: IpAddr, sink: SplitSink<Socket, Message>) -> Self {
+    /// `sink` is `None` only for [`Connection::dummy`], which never sends.
+    fn new(ip: IpAddr, sink: Option<SplitSink<Socket, Message>>) -> Self {
         let (events, _) = broadcast::channel(256);
         Self {
             ip,
-            sink: tokio::sync::Mutex::new(Some(sink)),
+            sink: tokio::sync::Mutex::new(sink),
             pending: Mutex::new(Pending::default()),
             events,
             next_id: AtomicU64::new(1),
@@ -580,7 +573,7 @@ mod tests {
         )
         .await;
         let (sink, _stream) = socket.split();
-        let inner = Arc::new(Inner::new("127.0.0.1".parse().unwrap(), sink));
+        let inner = Arc::new(Inner::new("127.0.0.1".parse().unwrap(), Some(sink)));
         (Connection { inner }, theirs)
     }
 

@@ -9,8 +9,7 @@ use std::net::IpAddr;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::json;
 
-use super::stream::{StreamStart, stream_item};
-use super::{connect_for_service, find_named, is_refusal, mmss, refreshed_catalogue, upnp_ip};
+use super::{connect_for_service, find_named};
 use crate::cli::{BookmarksAction, QueueAction};
 use crate::session::{self, Session, Target};
 use crate::sonos::local::Connection;
@@ -19,8 +18,12 @@ use crate::sonos::proto::Favorite;
 use crate::sonos::proto::HistoryItem;
 use crate::sonos::upnp::{self, Upnp};
 use crate::{bookmarks, catalogue, credentials, sonos};
-#[allow(unused_imports)]
-pub use x2rock::play::*;
+use x2rock::play::{
+    Enqueue, Naming, StreamStart, account_naming, article, enqueue_and_play, enqueue_item,
+    favorites_of, history_catalogue, is_refusal, mmss, play_item, playing_item,
+    refreshed_catalogue, refusal_was, replay_item, replayable, save_playing_favorite, stream_item,
+    upnp_ip,
+};
 
 fn print_sources(sources: &[upnp::BrowseItem], json: bool) {
     if json {
@@ -388,7 +391,7 @@ pub async fn queue_item(
         bail!(
             "{title:?} is {} {}, which holds albums and playlists rather than \
              tracks. Open it with `x2rock browse` and queue what is inside.",
-            super::article(kind.unwrap_or_default()),
+            article(kind.unwrap_or_default()),
             kind.unwrap_or_default()
         );
     }
@@ -861,16 +864,7 @@ pub async fn favorite_add(
 ) -> Result<()> {
     let outcome = save_playing_favorite(session, player, target, container).await?;
     if json {
-        println!(
-            "{}",
-            json!({
-                "name": outcome.name,
-                "service": outcome.service,
-                "kind": outcome.kind,
-                "id": outcome.id,
-                "saved": outcome.saved,
-            })
-        );
+        println!("{}", serde_json::to_string(&outcome)?);
     } else if outcome.saved {
         println!("Saved {} to Sonos favorites", outcome.name);
     } else {
@@ -1091,6 +1085,7 @@ pub async fn queue(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use x2rock::play::SONOS_PLAYLISTS;
 
     /// A dead account is swapped for the live preferred one; an account the
     /// household still holds is kept even when it is not the preferred one; a

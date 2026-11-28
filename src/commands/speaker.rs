@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::content::{find_content, queue_sources};
-use super::{Report, on_off, on_word, transition, upnp_ip};
+use super::{Report, on_off, on_word, transition};
 use crate::cli::{AlarmAction, AlarmsAction};
 use crate::session::{self, Session, Target};
 use crate::sonos;
@@ -19,6 +19,7 @@ use crate::sonos::local::Connection;
 use crate::sonos::proto::{Groups, Player};
 use crate::sonos::upnp::{self, Upnp};
 use crate::state::State;
+use x2rock::play::upnp_ip;
 
 /// One alarm as the JSON object `alarms --json` lists and `alarms add --json`
 /// returns, so the id an agent reads off a creation is the id it lists by.

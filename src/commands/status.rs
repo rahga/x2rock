@@ -7,12 +7,12 @@
 use anyhow::Result;
 use serde_json::json;
 
-use super::{mmss, upnp_ip};
 use crate::session::{self, Target};
 use crate::sonos::local::Connection;
 use crate::sonos::proto::{Groups, MetadataStatus, PlaybackStatus, Repeat, Volume};
 use crate::sonos::upnp::Upnp;
 use crate::{catalogue, hint, netid};
+use x2rock::play::{mmss, upnp_ip};
 
 fn now_line(status: &PlaybackStatus, meta: &MetadataStatus) -> String {
     let track = meta.track();

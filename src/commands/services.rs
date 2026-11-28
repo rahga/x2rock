@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::json;
 
 use super::ago;
-use super::content::{Enqueue, Pick, play_item, queue_item, queueable};
+use super::content::queue_item;
 use super::nth;
 use crate::cli::RateDirection;
 use crate::session;
@@ -23,8 +23,9 @@ use crate::sonos::upnp::{self, Upnp};
 use crate::state::State;
 use crate::{bookmarks, catalogue, credentials, hint, sonos};
 use x2rock::import::{capture_stored, default_nickname};
-#[allow(unused_imports)]
-pub use x2rock::play::*;
+use x2rock::play::{
+    Enqueue, Pick, RateOutcome, article, play_item, queueable, rate, use_refreshed_token,
+};
 
 /// A Plex account token as what a link yields: Plex sends no private key and
 /// no user hash, however the token was come by.
@@ -872,7 +873,7 @@ async fn favorite_container(
         ),
         "{:?} is {} {}, with nothing inside to open. Play it with: x2rock favorite {}",
         favorite.name,
-        super::article(favorite.category()),
+        article(favorite.category()),
         favorite.category(),
         hint::shell_arg(&favorite.name)
     );
@@ -1196,7 +1197,7 @@ async fn act_on_row(
         "{:?} is {} {}, which holds other containers rather than tracks. \
          Open it with: x2rock browse -s {} {}",
         item.title,
-        super::article(&item.item_type),
+        article(&item.item_type),
         item.item_type,
         hint::shell_arg(&service.name),
         hint::shell_arg(&item.id)

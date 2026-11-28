@@ -28,8 +28,7 @@ use crate::state::State;
 use crate::{credentials, sonos};
 use playback::{apply_crossfade, apply_repeat, apply_shuffle, apply_transport, play_or_resume};
 use volume::apply_vol;
-#[allow(unused_imports)]
-pub use x2rock::play::*;
+use x2rock::play::refreshed_catalogue;
 
 /// A rough age for a unix time, for a list where the exact second has never
 /// mattered: `accounts` dates its links with it and `say --voices` its
@@ -369,6 +368,7 @@ pub fn all_is_the_commands_own(command: &Command) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::sonos::upnp;
+    use x2rock::play::is_refusal;
     #[test]
     fn all_belongs_to_the_two_commands_that_redefine_it() {
         use clap::Parser;
@@ -388,13 +388,17 @@ mod tests {
     #[test]
     fn the_article_matches_the_word_after_it() {
         // "is a artist" is what prompted this.
-        assert_eq!(super::article("artist"), "an");
-        assert_eq!(super::article("albumList"), "an");
-        assert_eq!(super::article("Artist"), "an", "case is not the question");
-        assert_eq!(super::article("genre"), "a");
-        assert_eq!(super::article("collection"), "a");
-        assert_eq!(super::article("playlist"), "a");
-        assert_eq!(super::article(""), "a", "nothing to look at");
+        assert_eq!(x2rock::play::article("artist"), "an");
+        assert_eq!(x2rock::play::article("albumList"), "an");
+        assert_eq!(
+            x2rock::play::article("Artist"),
+            "an",
+            "case is not the question"
+        );
+        assert_eq!(x2rock::play::article("genre"), "a");
+        assert_eq!(x2rock::play::article("collection"), "a");
+        assert_eq!(x2rock::play::article("playlist"), "a");
+        assert_eq!(x2rock::play::article(""), "a", "nothing to look at");
     }
 
     use super::*;

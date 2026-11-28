@@ -25,12 +25,12 @@ use serde::Serialize;
 
 use crate::cli::SayArgs;
 use crate::commands::speaker::named_speaker;
-use crate::commands::stream::APP_ID;
 use crate::commands::{Report, ago, emit};
 use crate::session::{self, Session, Target};
 use crate::speech::{self, Config, Listing, Synth};
 use crate::state::State;
 use crate::{clipserve, store};
+use x2rock::play::APP_ID;
 
 /// How long the player gets to come for the clip. It took under a second in
 /// testing; this is for a busy player, not a slow one.

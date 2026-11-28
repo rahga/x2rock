@@ -1,8 +1,9 @@
-#[allow(unused_imports)]
 use x2rock::{
-    art, bookmarks, catalogue, credentials, discover, frontpage, hint, iheart, itunes, netid,
-    rereads, salt, session, sonos, state, stations, store, streams, testdir,
+    art, bookmarks, catalogue, credentials, discover, hint, itunes, netid, salt, session, sonos,
+    state, stations, store, streams,
 };
+#[cfg(test)]
+use x2rock::{iheart, testdir};
 
 mod cli;
 mod clipserve;
@@ -702,7 +703,7 @@ async fn run_session(cli: Cli, state: &mut State, session: &session::Session) ->
                 container,
                 json,
             }) => {
-                let upnp = sonos::upnp::Upnp::new(commands::upnp_ip(&target, player.ip()));
+                let upnp = sonos::upnp::Upnp::new(x2rock::play::upnp_ip(&target, player.ip()));
                 let playing = Some((&player, target.group_id.as_str(), container));
                 content::favorite_remove(&upnp, name.as_deref(), playing, json).await?;
             }

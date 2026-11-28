@@ -180,8 +180,10 @@ fn ssdp_player(reply: &str) -> Option<Ipv4Addr> {
             .filter(|(k, _)| k.trim().eq_ignore_ascii_case("LOCATION"))
             .map(|(_, v)| v.trim())
     })?;
-    let host = location.split("://").nth(1)?.split(['/', ':']).next()?;
-    host.parse().ok()
+    match crate::sonos::host_ip(location)? {
+        std::net::IpAddr::V4(ip) => Some(ip),
+        std::net::IpAddr::V6(_) => None,
+    }
 }
 
 #[cfg(test)]

@@ -1575,8 +1575,8 @@ pub async fn refreshed_catalogue(session: &Session) -> Result<catalogue::Catalog
 }
 
 /// What saving the playing track (or its album or playlist) as a Sonos
-/// favourite did.
-#[derive(Debug, Clone)]
+/// favourite did. Serialized as it stands for `favorite add --json`.
+#[derive(Debug, Clone, Serialize)]
 pub struct SavedFavorite {
     pub name: String,
     pub service: String,
@@ -1665,90 +1665,46 @@ pub async fn rate(
     want: sonos::smapi::RatingKind,
     refresh: bool,
 ) -> Result<RateOutcome> {
-    // Independent of each other - one is the Control API over the socket that
-    // is already open, the other a UPnP `ListAvailableServices` to the same
-    // player - so they overlap rather than queue. `refresh` is a no-op when
-    // the player's service-list version has not moved.
-    let mut catalogue = catalogue::Catalogue::load();
-    let upnp = Upnp::new(player.ip());
-    let (meta, dirty) =
-        tokio::try_join!(player.metadata(group), catalogue.refresh(&upnp, refresh))?;
-    let track_id = meta
-        .track()
-        .and_then(|t| t.id.as_ref())
-        .filter(|id| id.is_real())
-        .ok_or_else(|| {
-            anyhow!(
-                "nothing rateable is playing in {room_name} (a Live broadcast's track carries \
-                 no id to rate)"
-            )
-        })?;
-    let service_id = track_id
-        .service_id
-        .as_deref()
-        .ok_or_else(|| anyhow!("the current track names no service, so it cannot be rated"))?;
-
-    let service = catalogue
-        .by_id(service_id)
-        .ok_or_else(|| anyhow!("service {service_id} is not in this player's service list"))?
-        .clone();
-
-    // Asked before the call for the same reason `search` asks before
-    // `categories_for`: a freshly learned *empty* list is exactly what is
-    // worth writing, and `is_empty()` afterwards cannot tell that from a hit.
-    let learned = !catalogue.ratings_cached(&service.id);
-    let ratings = catalogue.ratings_for(&service).await?;
-    if dirty || learned {
-        catalogue.save()?;
-    }
-    ensure!(
-        !ratings.is_empty(),
-        "{} publishes no ratings, so nothing here can be rated.{}",
-        service.name,
-        // Only worth suggesting when the answer came from cache: a reply just
-        // fetched says what the service currently says, and re-fetching it is
-        // a round trip that cannot change the outcome.
-        if learned {
-            ""
-        } else {
-            " (Cached; `x2rock rate --refresh` re-reads it if the service has since added them.)"
+    let Rateable {
+        service,
+        object_id,
+        offered,
+        mut linked,
+        token,
+    } = match rateable(player, group, refresh).await? {
+        Ok(rateable) => rateable,
+        Err(NotRateable::NoTrack) => bail!(
+            "nothing rateable is playing in {room_name} (a Live broadcast's track carries \
+             no id to rate)"
+        ),
+        Err(NotRateable::NoService) => {
+            bail!("the current track names no service, so it cannot be rated")
         }
-    );
-
-    let mut linked = credentials::Credentials::load()?;
-    let household = player.household_id().await?;
-    let token = linked.token_for(&household, &service.id);
-
-    let mut refreshed = None;
-    let properties = sonos::smapi::extended_metadata(
-        &service,
-        token.as_ref(),
-        &track_id.object_id,
-        &mut refreshed,
-    )
-    .await?;
-    let token = use_refreshed_token(&mut linked, &service.id, token, refreshed);
-
-    // Two different refusals, told apart: no rating state at all (a track the
-    // service does not rate), and a state that does not offer this one (a
-    // Deezer track already in the favourites has no second heart to give).
-    // One message for both sent a person after the wrong cause.
-    let offered: Vec<&sonos::smapi::Rating> = properties
-        .iter()
-        .filter_map(|(propname, value)| {
-            sonos::smapi::RatingsMatch::offered(&ratings, propname, value)
-        })
-        .flatten()
-        .collect();
-    ensure!(
-        !offered.is_empty(),
-        "{} did not report a rating state for the current track, so it cannot be rated \
-         right now.",
-        service.name
-    );
+        Err(NotRateable::UnknownService(id)) => {
+            bail!("service {id} is not in this player's service list")
+        }
+        Err(NotRateable::NoRatings { service, learned }) => bail!(
+            "{service} publishes no ratings, so nothing here can be rated.{}",
+            // Only worth suggesting when the answer came from cache: a reply just
+            // fetched says what the service currently says, and re-fetching it is
+            // a round trip that cannot change the outcome.
+            if learned {
+                ""
+            } else {
+                " (Cached; `x2rock rate --refresh` re-reads it if the service has since added them.)"
+            }
+        ),
+        // Two different refusals, told apart: no rating state at all (a track the
+        // service does not rate), and a state that does not offer this one (a
+        // Deezer track already in the favourites has no second heart to give).
+        // One message for both sent a person after the wrong cause.
+        Err(NotRateable::NoState { service }) => bail!(
+            "{service} did not report a rating state for the current track, so it cannot be \
+             rated right now."
+        ),
+    };
     let chosen = offered
         .iter()
-        .copied()
         .find(|r| r.kind() == Some(want))
         .ok_or_else(|| {
             let mut can: Vec<&str> = offered
@@ -1776,7 +1732,7 @@ pub async fn rate(
     let result = sonos::smapi::rate_item(
         &service,
         token.as_ref(),
-        &track_id.object_id,
+        &object_id,
         &chosen.id,
         &mut refreshed,
     )
@@ -1847,32 +1803,91 @@ pub struct RatingOffers {
 /// The ratings on offer for what `group` plays: `None` for a track with
 /// nothing to rate (no id, a service publishing no ratings, no rating state).
 pub async fn rating_offers(player: &Connection, group: &str) -> Result<Option<RatingOffers>> {
+    let Ok(Rateable {
+        service, offered, ..
+    }) = rateable(player, group, false).await?
+    else {
+        return Ok(None);
+    };
+    let heart = offered.iter().any(is_heart);
+    let mut kinds: Vec<sonos::smapi::RatingKind> =
+        offered.iter().filter_map(|r| r.kind()).collect();
+    kinds.dedup();
+    Ok(Some(RatingOffers {
+        service: service.name,
+        kinds,
+        heart,
+    }))
+}
+
+/// What the playing track can be rated with, and what rating it needs: the
+/// shared front half of [`rate`] and [`rating_offers`].
+struct Rateable {
+    service: sonos::smapi::Service,
+    object_id: String,
+    /// Never empty.
+    offered: Vec<sonos::smapi::Rating>,
+    linked: credentials::Credentials,
+    token: Option<sonos::smapi::Token>,
+}
+
+/// Why the playing track cannot be rated, for [`rate`] to word.
+enum NotRateable {
+    NoTrack,
+    NoService,
+    UnknownService(String),
+    /// `learned`: the empty list was fetched just now rather than cached.
+    NoRatings {
+        service: String,
+        learned: bool,
+    },
+    NoState {
+        service: String,
+    },
+}
+
+async fn rateable(
+    player: &Connection,
+    group: &str,
+    refresh: bool,
+) -> Result<std::result::Result<Rateable, NotRateable>> {
+    // Independent of each other - one is the Control API over the socket that
+    // is already open, the other a UPnP `ListAvailableServices` to the same
+    // player - so they overlap rather than queue. `refresh` is a no-op when
+    // the player's service-list version has not moved.
     let mut catalogue = catalogue::Catalogue::load();
     let upnp = Upnp::new(player.ip());
-    let (meta, dirty) = tokio::try_join!(player.metadata(group), catalogue.refresh(&upnp, false))?;
+    let (meta, dirty) =
+        tokio::try_join!(player.metadata(group), catalogue.refresh(&upnp, refresh))?;
     let Some(track_id) = meta
         .track()
         .and_then(|t| t.id.as_ref())
         .filter(|id| id.is_real())
     else {
-        return Ok(None);
+        return Ok(Err(NotRateable::NoTrack));
     };
-    let Some(service) = track_id
-        .service_id
-        .as_deref()
-        .and_then(|id| catalogue.by_id(id))
-        .cloned()
-    else {
-        return Ok(None);
+    let Some(service_id) = track_id.service_id.as_deref() else {
+        return Ok(Err(NotRateable::NoService));
     };
+    let Some(service) = catalogue.by_id(service_id).cloned() else {
+        return Ok(Err(NotRateable::UnknownService(service_id.to_string())));
+    };
+
+    // Asked before the call for the same reason `search` asks before
+    // `categories_for`: a freshly learned *empty* list is exactly what is
+    // worth writing, and `is_empty()` afterwards cannot tell that from a hit.
     let learned = !catalogue.ratings_cached(&service.id);
     let ratings = catalogue.ratings_for(&service).await?;
     if dirty || learned {
         catalogue.save()?;
     }
     if ratings.is_empty() {
-        return Ok(None);
+        return Ok(Err(NotRateable::NoRatings {
+            service: service.name,
+            learned,
+        }));
     }
+
     let mut linked = credentials::Credentials::load()?;
     let household = player.household_id().await?;
     let token = linked.token_for(&household, &service.id);
@@ -1884,29 +1899,34 @@ pub async fn rating_offers(player: &Connection, group: &str) -> Result<Option<Ra
         &mut refreshed,
     )
     .await?;
-    let _ = use_refreshed_token(&mut linked, &service.id, token, refreshed);
-    let offered: Vec<&sonos::smapi::Rating> = properties
+    let token = use_refreshed_token(&mut linked, &service.id, token, refreshed);
+    let offered: Vec<sonos::smapi::Rating> = properties
         .iter()
         .filter_map(|(propname, value)| {
             sonos::smapi::RatingsMatch::offered(&ratings, propname, value)
         })
         .flatten()
+        .cloned()
         .collect();
     if offered.is_empty() {
-        return Ok(None);
+        return Ok(Err(NotRateable::NoState {
+            service: service.name,
+        }));
     }
-    let heart = offered.iter().any(|r| {
-        r.string_id.to_uppercase().starts_with("SAVE")
-            || r.kind() == Some(sonos::smapi::RatingKind::Unfavorite)
-    });
-    let mut kinds: Vec<sonos::smapi::RatingKind> =
-        offered.iter().filter_map(|r| r.kind()).collect();
-    kinds.dedup();
-    Ok(Some(RatingOffers {
-        service: service.name.clone(),
-        kinds,
-        heart,
+    Ok(Ok(Rateable {
+        service,
+        object_id: track_id.object_id.clone(),
+        offered,
+        linked,
+        token,
     }))
+}
+
+/// A heart service's rating (Deezer's favourites) rather than a thumb: the
+/// distinction [`rate_done`] words and [`RatingOffers::heart`] reports.
+fn is_heart(rating: &sonos::smapi::Rating) -> bool {
+    rating.string_id.to_uppercase().starts_with("SAVE")
+        || rating.kind() == Some(sonos::smapi::RatingKind::Unfavorite)
 }
 
 /// A recently played item as it can be played *now*.

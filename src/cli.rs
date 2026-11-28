@@ -1536,8 +1536,8 @@ pub struct PickArgs {
 }
 
 impl PickArgs {
-    pub fn pick(self) -> Option<crate::commands::content::Pick> {
-        use crate::commands::content::{Enqueue, Pick};
+    pub fn pick(self) -> Option<x2rock::play::Pick> {
+        use x2rock::play::{Enqueue, Pick};
         let (row, how) = match self {
             Self { play: Some(n), .. } => (n, Enqueue::Play),
             Self { queue: Some(n), .. } => (n, Enqueue::End),
@@ -2074,8 +2074,8 @@ mod tests {
     /// and two at once would leave which one ran up to argument order.
     #[test]
     fn a_listing_picks_one_row_one_way() {
-        use crate::commands::content::Enqueue;
         use clap::Parser;
+        use x2rock::play::Enqueue;
         let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once(&"x2rock").chain(args));
         let pick = |args: &[&str]| match parse(args).expect("valid").command {
             Command::Search { pick, .. } | Command::Browse { pick, .. } => {

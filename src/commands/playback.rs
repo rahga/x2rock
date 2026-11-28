@@ -7,15 +7,13 @@
 use anyhow::{Result, bail, ensure};
 use serde::Serialize;
 
-use super::stream::{StreamStart, stream_item};
-use super::{Report, on_off, on_word, refreshed_catalogue, transition, upnp_ip};
+use super::{Report, on_off, on_word, transition};
 use crate::session::{self, Target};
 use crate::sonos::local::Connection;
 use crate::sonos::proto::{MetadataStatus, Repeat};
 use crate::sonos::upnp::Upnp;
 use crate::{credentials, hint, streams};
-#[allow(unused_imports)]
-pub use x2rock::play::*;
+use x2rock::play::{StreamStart, play_confirmed, refreshed_catalogue, stream_item, upnp_ip};
 
 /// A play mode read or set: repeat, shuffle or crossfade on a group.
 ///
@@ -279,6 +277,7 @@ mod tests {
     use super::*;
     use crate::sonos;
     use serde_json::json;
+    use x2rock::play::{playback_failed_message, refused_play};
 
     /// Each mode carries its own JSON key (the skill documents `repeat`,
     /// `shuffle`, `crossfade` beside `room`) and prints the "from → to" line

@@ -15,8 +15,7 @@ use super::speaker::named_speaker;
 use crate::session::{self};
 use crate::state::State;
 use crate::{hint, stations};
-#[allow(unused_imports)]
-pub use x2rock::play::*;
+use x2rock::play::{APP_ID, STREAM_START, Started, report_started, stream_url};
 
 /// The `--json` form of [`report_started`], so the two commands that start a
 /// stream cannot describe success differently.
@@ -301,6 +300,7 @@ async fn play_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use x2rock::play::{audio_type, shaped_like_file};
 
     /// Real header blocks, as the servers sent them on 2026-09-19.
     const DEEZER_FILE: &str = "HTTP/1.1 206 Partial Content\r\n\

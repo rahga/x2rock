@@ -30,11 +30,12 @@ use std::time::Duration;
 
 use crate::cli::RateDirection;
 use crate::commands::speaker::HomeTheater;
-use crate::commands::{Report, household, playback, services, speaker, upnp_ip, volume};
+use crate::commands::{Report, household, playback, speaker, volume};
 use crate::session::{self, Session};
 use crate::sonos::local::Unreachable;
 use crate::sonos::upnp::Upnp;
 use crate::state::State;
+use x2rock::play::upnp_ip;
 
 /// A write whose whole report is what it says on the status line: a rating's
 /// "Added to favorites on Deezer", a sleep timer's new time.
@@ -317,7 +318,7 @@ impl Speakers {
     pub async fn rate(&self, room: &str, direction: RateDirection) -> Result<Vec<String>> {
         self.write_target(room, |s, target| async move {
             let player = session::coordinator(&s, &target).await?;
-            let rated = services::rate(
+            let rated = x2rock::play::rate(
                 &player,
                 &target.group_id,
                 &target.name,
