@@ -165,15 +165,24 @@ pub async fn post(
 /// `target`". The one place the deadline is applied, so every request below
 /// gets the same bound - connect included - and says what it was doing when it
 /// ran out.
+///
+/// The target is named without its query string, which is where a credential
+/// rides - Plex's `X-Plex-Token` in a cover URL - and this error is logged.
 async fn within<T>(
     timeout: Duration,
     doing: &str,
     target: &str,
     fut: impl Future<Output = Result<T>>,
 ) -> Result<T> {
+    let target = without_query(target);
     tokio::time::timeout(timeout, fut)
         .await
         .map_err(|_| anyhow!("timed out after {timeout:?} {doing} {target}"))?
+}
+
+/// `url` up to its `?`, so a query-string credential never reaches an error.
+fn without_query(url: &str) -> &str {
+    url.split_once('?').map_or(url, |(before, _)| before)
 }
 
 /// One HTTP/1.1 GET. Service manifests and presentation maps are plain
@@ -682,6 +691,24 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_timeout_names_the_url_without_its_query() {
+        let e = super::within(
+            Duration::from_millis(1),
+            "fetching",
+            "http://10.0.0.5:32400/photo?X-Plex-Token=secret",
+            std::future::pending::<Result<()>>(),
+        )
+        .await
+        .unwrap_err();
+        let text = format!("{e:#}");
+        assert!(
+            text.ends_with("fetching http://10.0.0.5:32400/photo"),
+            "{text}"
+        );
+        assert!(!text.contains("secret"), "{text}");
+    }
+
     use super::*;
 
     #[test]

@@ -148,60 +148,59 @@ fn parse_pin(body: &str) -> Result<(u64, String, Option<String>)> {
 /// that trade written down.
 ///
 /// The token appears percent-encoded (`%3D`) inside the outer URL, but not
-/// always, so both spellings of the `=` are accepted.
+/// always, so every spelling [`token_span`] knows is accepted.
 pub fn token_in(url: &str) -> Option<String> {
-    let at = url.find("X-Plex-Token")? + "X-Plex-Token".len();
-    let rest = &url[at..];
-    let rest = rest
-        .strip_prefix("=")
-        .or_else(|| rest.strip_prefix("%3D"))
-        .or_else(|| rest.strip_prefix("%3d"))?;
-    let token: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    match token.is_empty() {
-        true => None,
-        false => Some(token),
-    }
+    token_span(url, 0).map(|(start, end)| url[start..end].to_string())
 }
 
 /// URL or text with every `X-Plex-Token` parameter redacted to `<token>`.
+/// Shares [`token_span`] with [`token_in`], so what one can find the other
+/// hides.
 pub fn redact_token(url: &str) -> Cow<'_, str> {
-    if !url.contains("X-Plex-Token") {
+    let Some(first) = token_span(url, 0) else {
         return Cow::Borrowed(url);
-    }
+    };
     let mut out = String::with_capacity(url.len());
-    let mut remaining = url;
-    while let Some(at) = remaining.find("X-Plex-Token") {
-        let rest_start = at + "X-Plex-Token".len();
-        let rest = &remaining[rest_start..];
-        let eq_len = if rest.starts_with('=') {
-            1
-        } else if rest.starts_with("%3D") || rest.starts_with("%3d") {
-            3
-        } else {
-            out.push_str(&remaining[..rest_start]);
-            remaining = &remaining[rest_start..];
+    let mut done = 0;
+    let mut next = Some(first);
+    while let Some((start, end)) = next {
+        out.push_str(&url[done..start]);
+        out.push_str("<token>");
+        done = end;
+        next = token_span(url, end);
+    }
+    out.push_str(&url[done..]);
+    Cow::Owned(out)
+}
+
+/// The byte range of the first `X-Plex-Token` value at or after `from`: the
+/// name in any case, then `=` plain, percent-encoded once (`%3D`) or twice
+/// (`%253D`, a URL nested in a URL nested in a URL), then the token itself.
+/// A name with no separator or an empty value is skipped, not stopped at.
+fn token_span(url: &str, from: usize) -> Option<(usize, usize)> {
+    const NAME: &str = "x-plex-token";
+    // ASCII lowercasing keeps every byte where it was, so offsets carry over.
+    let lower = url.to_ascii_lowercase();
+    let mut at = from;
+    while let Some(found) = lower.get(at..)?.find(NAME) {
+        let after = at + found + NAME.len();
+        at = after;
+        let Some(sep) = ["=", "%3d", "%253d"]
+            .into_iter()
+            .find(|sep| lower[after..].starts_with(sep))
+        else {
             continue;
         };
-        let token_start = rest_start + eq_len;
-        let token_len = remaining[token_start..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .map(|c| c.len_utf8())
-            .sum::<usize>();
-        if token_len == 0 {
-            out.push_str(&remaining[..token_start]);
-            remaining = &remaining[token_start..];
-            continue;
+        let start = after + sep.len();
+        let len = url[start..]
+            .bytes()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_')
+            .count();
+        if len > 0 {
+            return Some((start, start + len));
         }
-        out.push_str(&remaining[..token_start]);
-        out.push_str("<token>");
-        remaining = &remaining[token_start + token_len..];
     }
-    out.push_str(remaining);
-    Cow::Owned(out)
+    None
 }
 
 /// How long one of the account's own servers gets to answer for its libraries.
@@ -567,6 +566,17 @@ mod tests {
         assert_eq!(
             redact_token("http://x?X-Plex-Token="),
             "http://x?X-Plex-Token="
+        );
+        assert_eq!(
+            redact_token(
+                "http://x?x-plex-token=lower&u=a%253Fx-plex-token%253Dnested&X-Plex-Token=3"
+            ),
+            "http://x?x-plex-token=<token>&u=a%253Fx-plex-token%253D<token>&X-Plex-Token=<token>"
+        );
+        // A bare name before the real one does not hide the real one.
+        assert_eq!(
+            token_in("http://x/X-Plex-Token/y?X-Plex-Token=abc").as_deref(),
+            Some("abc")
         );
     }
 }
