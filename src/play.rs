@@ -118,7 +118,8 @@ pub async fn play_item(
             kind.unwrap_or_default()
         );
     }
-    if !from_start && kind.is_some_and(is_resumable) {
+    // A chapter asked for by number is a place to start, so it is not resumed.
+    if !from_start && track.is_none() && kind.is_some_and(is_resumable) {
         return play_resumed(session, room, service, token, id, title).await;
     }
     let how = match track {
@@ -232,8 +233,22 @@ pub async fn play_one(
     // a refusal that was certain (and printed as if something had gone wrong).
     // Measured on iHeart's `artist_radio.1648`, 2026-10-07.
     let program = kind.is_some_and(sonos::smapi::is_program);
+    // Only the queue can start a container further in. The fallbacks below
+    // play it from its first track, which is not what was asked for.
+    let further_in = match how {
+        Enqueue::PlayFrom(n) if n > 1 => Some(n),
+        _ => None,
+    };
+    let naming = Naming::of(service, token).filter(|_| !streamish);
+    if let (Some(n), None) = (further_in, &naming) {
+        bail!(
+            "{title:?} cannot start at track {n}: {} gives no way to put it in the queue, \
+             and only the queue can start partway through. Play it without --track.",
+            service.name
+        );
+    }
     let mut upnp_off = false;
-    if !streamish && let Some(naming) = Naming::of(service, token) {
+    if let Some(naming) = naming {
         let first = match program {
             true => play_radio(session, room, service, &naming, id, title).await,
             false => enqueue_item(session, room, service, &naming, id, title, kind, how).await,
@@ -243,6 +258,11 @@ pub async fn play_one(
             // Only a refusal earns the fallback. An unreachable coordinator is
             // not the item's fault and the stream session cannot fix it.
             Err(e) if is_refusal(&e) => {
+                if let Some(n) = further_in {
+                    return Err(e.context(format!(
+                        "{title:?} would not go in the queue, so it cannot start at track {n}"
+                    )));
+                }
                 upnp_off = upnp::Fault::of(&e).is_some_and(|f| !f.is_per_action());
                 let what = match program {
                     true => "would not play as radio",

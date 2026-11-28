@@ -61,15 +61,29 @@ impl Prefs {
         let Some(p) = path else {
             return Self::default();
         };
-        // Missing is default; unreadable or corrupt is kept aside at the next save.
-        let mut prefs = x2rock::store::load_json::<Prefs>(&p).unwrap_or_else(|e| {
-            eprintln!("x2rock-deck: could not load settings: {e:#}");
-            Prefs {
-                unreadable: true,
-                ..Default::default()
+        // Missing is default. Corrupt is kept aside at the next save. A file that
+        // could not be read this time - locked by a scanner, a permissions slip -
+        // may be perfectly good, so this session runs on defaults and never
+        // saves over it.
+        let mut prefs = match x2rock::store::load_json::<Prefs>(&p) {
+            Ok(prefs) => Prefs {
+                path: Some(p),
+                ..prefs
+            },
+            Err(e) => {
+                eprintln!("x2rock-deck: could not load settings: {e:#}");
+                let corrupt = e.chain().any(|c| {
+                    c.is::<serde_json::Error>()
+                        || c.downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::InvalidData)
+                });
+                Prefs {
+                    unreadable: corrupt,
+                    path: corrupt.then_some(p),
+                    ..Default::default()
+                }
             }
-        });
-        prefs.path = Some(p);
+        };
         prefs.theme = prefs
             .color_theme
             .clone()
@@ -165,6 +179,24 @@ mod tests {
             garbage,
             ".bad still holds original garbage"
         );
+    }
+
+    #[test]
+    fn prefs_that_cannot_be_read_are_never_saved_over() {
+        let temp = x2rock::testdir::TempDir::new("prefs-io-error");
+        // A directory where the file belongs: reading it fails, but nothing
+        // says what is there is corrupt.
+        let prefs_path = temp.path().join("prefs.json");
+        std::fs::create_dir(&prefs_path).expect("create dir");
+
+        let mut prefs = Prefs::load_from(Some(prefs_path.clone()));
+        assert_eq!(prefs.theme, "DEFAULT");
+        assert!(!prefs.unreadable);
+
+        prefs.theme = "OCEAN".into();
+        prefs.save();
+        assert!(prefs_path.is_dir(), "left as it was");
+        assert!(!x2rock::store::sibling(&prefs_path, "bad").exists());
     }
 
     #[test]
