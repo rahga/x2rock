@@ -148,59 +148,63 @@ fn parse_pin(body: &str) -> Result<(u64, String, Option<String>)> {
 /// that trade written down.
 ///
 /// The token appears percent-encoded (`%3D`) inside the outer URL, but not
-/// always, so every spelling [`token_span`] knows is accepted.
+/// always, so every spelling [`token_spans`] knows is accepted.
 pub fn token_in(url: &str) -> Option<String> {
-    token_span(url, 0).map(|(start, end)| url[start..end].to_string())
+    token_spans(url)
+        .next()
+        .map(|(start, end)| url[start..end].to_string())
 }
 
 /// URL or text with every `X-Plex-Token` parameter redacted to `<token>`.
-/// Shares [`token_span`] with [`token_in`], so what one can find the other
+/// Shares [`token_spans`] with [`token_in`], so what one can find the other
 /// hides.
 pub fn redact_token(url: &str) -> Cow<'_, str> {
-    let Some(first) = token_span(url, 0) else {
+    let mut spans = token_spans(url).peekable();
+    if spans.peek().is_none() {
         return Cow::Borrowed(url);
-    };
+    }
     let mut out = String::with_capacity(url.len());
     let mut done = 0;
-    let mut next = Some(first);
-    while let Some((start, end)) = next {
+    for (start, end) in spans {
         out.push_str(&url[done..start]);
         out.push_str("<token>");
         done = end;
-        next = token_span(url, end);
     }
     out.push_str(&url[done..]);
     Cow::Owned(out)
 }
 
-/// The byte range of the first `X-Plex-Token` value at or after `from`: the
-/// name in any case, then `=` plain, percent-encoded once (`%3D`) or twice
-/// (`%253D`, a URL nested in a URL nested in a URL), then the token itself.
-/// A name with no separator or an empty value is skipped, not stopped at.
-fn token_span(url: &str, from: usize) -> Option<(usize, usize)> {
+/// The byte range of each `X-Plex-Token` value in `url`, in order: the name in
+/// any case, then `=` plain, percent-encoded once (`%3D`) or twice (`%253D`, a
+/// URL nested in a URL nested in a URL), then the token itself. A name with no
+/// separator or an empty value is skipped, not stopped at.
+fn token_spans(url: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
     const NAME: &str = "x-plex-token";
     // ASCII lowercasing keeps every byte where it was, so offsets carry over.
     let lower = url.to_ascii_lowercase();
-    let mut at = from;
-    while let Some(found) = lower.get(at..)?.find(NAME) {
-        let after = at + found + NAME.len();
-        at = after;
-        let Some(sep) = ["=", "%3d", "%253d"]
-            .into_iter()
-            .find(|sep| lower[after..].starts_with(sep))
-        else {
-            continue;
-        };
-        let start = after + sep.len();
-        let len = url[start..]
-            .bytes()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_')
-            .count();
-        if len > 0 {
-            return Some((start, start + len));
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        while let Some(found) = lower.get(at..)?.find(NAME) {
+            let after = at + found + NAME.len();
+            at = after;
+            let Some(sep) = ["=", "%3d", "%253d"]
+                .into_iter()
+                .find(|sep| lower[after..].starts_with(sep))
+            else {
+                continue;
+            };
+            let start = after + sep.len();
+            let len = url[start..]
+                .bytes()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_')
+                .count();
+            if len > 0 {
+                at = start + len;
+                return Some((start, start + len));
+            }
         }
-    }
-    None
+        None
+    })
 }
 
 /// How long one of the account's own servers gets to answer for its libraries.
@@ -209,14 +213,14 @@ fn token_span(url: &str, from: usize) -> Option<(usize, usize)> {
 const SERVER_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// A music library on one of the account's own Plex servers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Library {
+#[derive(Debug)]
+struct Library {
     /// The server's `clientIdentifier`, the first part of every Plex SMAPI id.
-    pub machine: String,
-    pub server: String,
+    machine: String,
+    server: String,
     /// The library section's key, the second part.
-    pub key: String,
-    pub title: String,
+    key: String,
+    title: String,
 }
 
 /// One of the account's own servers, as `plex.tv/api/v2/resources` lists it.
@@ -244,12 +248,8 @@ struct Server {
 /// off (`presence` false) is not asked at all.
 pub async fn library_rows(token: &str) -> Result<Vec<super::smapi::Item>> {
     let client = client_identifier();
-    let headers = [
-        ("Accept", "application/json"),
-        ("X-Plex-Token", token),
-        ("X-Plex-Client-Identifier", client.as_str()),
-        ("X-Plex-Product", "x2rock"),
-    ];
+    let mut headers = json_headers(token, &client).to_vec();
+    headers.push(("X-Plex-Product", "x2rock"));
     let (status, body) = http::get_with(
         "https://plex.tv/api/v2/resources?includeHttps=1",
         TIMEOUT,
@@ -265,31 +265,47 @@ pub async fn library_rows(token: &str) -> Result<Vec<super::smapi::Item>> {
     Ok(rows(&found.into_iter().flatten().collect::<Vec<_>>()))
 }
 
-/// The music libraries on `server`, from the first of its addresses to answer;
-/// none if it cannot be reached.
-async fn libraries_on(server: &Server, client: &str) -> Vec<Library> {
-    let headers = [
+/// The headers every JSON request to plex.tv or a server carries.
+fn json_headers<'a>(token: &'a str, client: &'a str) -> [(&'static str, &'a str); 3] {
+    [
         ("Accept", "application/json"),
-        ("X-Plex-Token", server.access_token.as_str()),
+        ("X-Plex-Token", token),
         ("X-Plex-Client-Identifier", client),
-    ];
-    for uri in &server.uris {
-        let url = format!("{uri}/library/sections");
-        if let Ok((200, body)) = http::get_with(&url, SERVER_TIMEOUT, &headers).await
-            && let Ok(sections) = parse_sections(&body)
-        {
-            return sections
-                .into_iter()
-                .map(|(key, title)| Library {
-                    machine: server.machine.clone(),
-                    server: server.name.clone(),
-                    key,
-                    title,
-                })
-                .collect();
-        }
+    ]
+}
+
+/// The music libraries on `server`, from the first of its addresses to answer;
+/// none if it cannot be reached. The addresses are asked at once, not in turn:
+/// away from home the local one goes unanswered, and waiting out its timeout
+/// before trying the public one held the listing for seconds.
+async fn libraries_on(server: &Server, client: &str) -> Vec<Library> {
+    // `select_ok` panics on nothing to select from.
+    if server.uris.is_empty() {
+        return Vec::new();
     }
-    Vec::new()
+    let headers = json_headers(&server.access_token, client);
+    let headers = &headers;
+    let asks = server.uris.iter().map(|uri| {
+        Box::pin(async move {
+            let url = format!("{uri}/library/sections");
+            match http::get_with(&url, SERVER_TIMEOUT, headers).await? {
+                (200, body) => parse_sections(&body),
+                (status, _) => bail!("HTTP {status}"),
+            }
+        })
+    });
+    let Ok((sections, _)) = futures_util::future::select_ok(asks).await else {
+        return Vec::new();
+    };
+    sections
+        .into_iter()
+        .map(|(key, title)| Library {
+            machine: server.machine.clone(),
+            server: server.name.clone(),
+            key,
+            title,
+        })
+        .collect()
 }
 
 /// The account's own, present servers out of a `resources` reply, each with

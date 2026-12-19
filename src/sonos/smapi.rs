@@ -684,12 +684,13 @@ pub async fn metadata(
                 && id == "root"
                 && service.id == super::plex::SERVICE_ID =>
         {
-            match token.map(|t| super::plex::library_rows(&t.token)) {
-                Some(rows) => match rows.await {
-                    Ok(items) if !items.is_empty() => Ok(page(items, index, count)),
-                    _ => Err(e),
-                },
-                None => Err(e),
+            if let Some(t) = token
+                && let Ok(items) = super::plex::library_rows(&t.token).await
+                && !items.is_empty()
+            {
+                Ok(page(items, index, count))
+            } else {
+                Err(e)
             }
         }
         // A shelf `getMetadata` will not open - Deezer's Recently played - is

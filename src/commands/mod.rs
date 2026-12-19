@@ -387,18 +387,15 @@ mod tests {
 
     #[test]
     fn the_article_matches_the_word_after_it() {
+        use x2rock::play::article;
         // "is a artist" is what prompted this.
-        assert_eq!(x2rock::play::article("artist"), "an");
-        assert_eq!(x2rock::play::article("albumList"), "an");
-        assert_eq!(
-            x2rock::play::article("Artist"),
-            "an",
-            "case is not the question"
-        );
-        assert_eq!(x2rock::play::article("genre"), "a");
-        assert_eq!(x2rock::play::article("collection"), "a");
-        assert_eq!(x2rock::play::article("playlist"), "a");
-        assert_eq!(x2rock::play::article(""), "a", "nothing to look at");
+        assert_eq!(article("artist"), "an");
+        assert_eq!(article("albumList"), "an");
+        assert_eq!(article("Artist"), "an", "case is not the question");
+        assert_eq!(article("genre"), "a");
+        assert_eq!(article("collection"), "a");
+        assert_eq!(article("playlist"), "a");
+        assert_eq!(article(""), "a", "nothing to look at");
     }
 
     use super::*;

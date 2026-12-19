@@ -76,11 +76,11 @@ impl Endpoint {
 fn parse_url(url: &str) -> Result<(Endpoint, String)> {
     let (scheme, rest) = url
         .split_once("://")
-        .ok_or_else(|| anyhow!("not a URL: {url}"))?;
+        .ok_or_else(|| anyhow!("not a URL: {}", without_query(url)))?;
     let tls = match scheme {
         "https" => true,
         "http" => false,
-        other => bail!("unsupported scheme {other:?} in {url}"),
+        other => bail!("unsupported scheme {other:?} in {}", without_query(url)),
     };
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
@@ -95,7 +95,7 @@ fn parse_url(url: &str) -> Result<(Endpoint, String)> {
         _ => (authority, if tls { 443 } else { 80 }),
     };
     if host.is_empty() {
-        bail!("no host in {url}");
+        bail!("no host in {}", without_query(url));
     }
     Ok((
         Endpoint {
@@ -181,6 +181,7 @@ async fn within<T>(
 }
 
 /// `url` up to its `?`, so a query-string credential never reaches an error.
+/// Every error in this module that names a URL names it through this.
 fn without_query(url: &str) -> &str {
     url.split_once('?').map_or(url, |(before, _)| before)
 }
