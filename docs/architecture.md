@@ -807,8 +807,10 @@ Each player keeps every account's SMAPI credentials and puts them in a variable 
 `ThirdPartyMediaServersX`. It appears only in the **initial** `ZoneGroupTopology` event sent to a new
 subscriber. It is not in `GetZoneGroupState`, and `QueryStateVariable` answers 401. So reading it
 needs the player to connect back (TCP 3401, `--callback-port`, `0` for ephemeral). The envelope
-(`2:` prefix) is keyed to the household id. The method is SoCo's, published in
-[SoCo PR #1010](https://github.com/SoCo/SoCo/pull/1010), and holds across firmware generations.
+(`2:` prefix) is keyed to the household id. The method was published by a
+contributor in [SoCo PR #1010](https://github.com/SoCo/SoCo/pull/1010), a draft; SoCo's maintainer
+has declined to include the decryption, so it is not part of SoCo. It holds across firmware
+generations.
 x2rock's implementation is `src/sonos/stored.rs`: `decrypt_accounts` is pure and tested with
 synthetic vectors and a synthetic salt, and `capture_envelope` does the network part. The real
 salt is not in the tree: `x2rock salt` (`src/salt.rs`) takes it from the person and keeps it in

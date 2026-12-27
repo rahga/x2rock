@@ -14,8 +14,9 @@
 //! search/browse can ride the household's own stored token, with no browser flow
 //! at all. It opens exactly the services whose link flow this tool cannot drive.
 //!
-//! The mechanism was published by [SoCo PR
-//! #1010](https://github.com/SoCo/SoCo/pull/1010) and verified byte-for-byte
+//! The mechanism was published by a contributor in [SoCo PR
+//! #1010](https://github.com/SoCo/SoCo/pull/1010), which SoCo's maintainer has
+//! declined to merge with the decryption in it, and verified byte-for-byte
 //! against a real household before this was written: three services x2rock had
 //! linked itself decrypt to the same token bytes it already held.
 //!
