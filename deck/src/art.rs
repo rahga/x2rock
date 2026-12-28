@@ -303,7 +303,7 @@ mod tests {
     async fn failed_jobs_release_their_slots() {
         let loader = Loader::default();
         for _ in 0..5 {
-            let mut load = Box::pin(loader.run(|permit| async move {
+            let mut load = std::pin::pin!(loader.run(|permit| async move {
                 let _permit = permit;
                 Err::<(), _>("synthetic fetch failure")
             }));
