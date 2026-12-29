@@ -519,8 +519,11 @@ impl Open {
             Some(&item.item_type),
             &item.id,
             &item.title,
-            false,
-            None,
+            // Not waited for: the room's pause and volume queue behind this.
+            x2rock::play::Start {
+                no_wait: true,
+                ..Default::default()
+            },
         )
         .await;
         // x2rock's play routes refresh and store a token without saying so.

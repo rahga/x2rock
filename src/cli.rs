@@ -508,7 +508,13 @@ pub enum Command {
     /// track goes in the queue and starts, a station becomes the room's
     /// source, a stream streams, a book resumes. It plays from the account it
     /// was played from, or the household's current one if that account is gone.
-    Replay { query: String },
+    Replay {
+        query: String,
+        /// Return as soon as the room accepts a queued play, without waiting to
+        /// see it start.
+        #[arg(long)]
+        no_wait: bool,
+    },
     /// Search music services. A term with no `--service` asks every service
     /// that can answer, at once, and merges the results; `--service` asks one.
     /// Neither, and it lists what can be searched.
@@ -633,6 +639,14 @@ pub enum Command {
         /// track.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         track: Option<u32>,
+        /// With --track, that track's own id: it is found by this among the
+        /// tracks queued, in case the player numbers them differently.
+        #[arg(long, value_name = "ID", requires = "track")]
+        song: Option<String>,
+        /// Return as soon as the room accepts the play, without waiting to see
+        /// it start.
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Search the internet radio directory: stations from outside Sonos's
     /// catalogue entirely.
@@ -887,6 +901,10 @@ pub enum Command {
         /// Queue it after the current track instead of replacing what plays.
         #[arg(long)]
         next: bool,
+        /// Return as soon as the room accepts the play, without waiting to see
+        /// it start.
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Play a saved playlist - a "Sonos playlist" - by name or id.
     ///
@@ -1539,7 +1557,7 @@ impl PickArgs {
     pub fn pick(self) -> Option<x2rock::play::Pick> {
         use x2rock::play::{Enqueue, Pick};
         let (row, how) = match self {
-            Self { play: Some(n), .. } => (n, Enqueue::Play),
+            Self { play: Some(n), .. } => (n, Enqueue::Play(Default::default())),
             Self { queue: Some(n), .. } => (n, Enqueue::End),
             Self { next: Some(n), .. } => (n, Enqueue::Next),
             _ => return None,
@@ -2093,7 +2111,7 @@ mod tests {
         );
         assert_eq!(
             pick(&["search", "x", "--play", "1"]),
-            Some((1, Enqueue::Play))
+            Some((1, Enqueue::Play(Default::default())))
         );
         assert_eq!(pick(&["search", "x"]), None);
         assert!(parse(&["search", "x", "--play", "1", "--queue", "2"]).is_err());

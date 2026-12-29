@@ -19,7 +19,7 @@ use crate::sonos::proto::HistoryItem;
 use crate::sonos::upnp::{self, Upnp};
 use crate::{bookmarks, catalogue, credentials, sonos};
 use x2rock::play::{
-    Enqueue, Naming, QueueStart, StreamStart, account_naming, article, enqueue_and_play,
+    Enqueue, Naming, QueueStart, Start, StreamStart, account_naming, article, enqueue_and_play,
     enqueue_item, favorites_of, history_catalogue, is_refusal, mmss, play_item, playing_item,
     refreshed_catalogue, refusal_was, replay_item, replayable, save_playing_favorite, stream_item,
     upnp_ip,
@@ -276,6 +276,7 @@ async fn play_bookmark(
     target: &Target,
     bookmark: &bookmarks::Bookmark,
     cdudn: &str,
+    no_wait: bool,
 ) -> Result<QueueStart> {
     let upnp = Upnp::new(upnp_ip(target, player.ip()));
     enqueue_and_play(
@@ -284,7 +285,10 @@ async fn play_bookmark(
         &upnp,
         &bookmark.uri(),
         &bookmark.didl(cdudn),
-        None,
+        Start {
+            no_wait,
+            ..Start::default()
+        },
     )
     .await
 }
@@ -303,8 +307,7 @@ pub async fn run_play_item(
     kind: Option<&str>,
     id: &str,
     title: Option<&String>,
-    from_start: bool,
-    track: Option<u32>,
+    start: Start<'_>,
 ) -> Result<()> {
     let (session, chosen, token) = connect_for_service(ip, household, room, service).await?;
     play_item(
@@ -315,8 +318,7 @@ pub async fn run_play_item(
         kind,
         id,
         title.map(String::as_str).unwrap_or(id),
-        from_start,
-        track,
+        start,
     )
     .await
 }
@@ -364,7 +366,7 @@ pub async fn queue_item(
     kind: Option<&str>,
     id: &str,
     title: &str,
-    how: Enqueue,
+    how: Enqueue<'_>,
 ) -> Result<()> {
     // Refused rather than half-worked. `play-item` answers a stream by streaming
     // it, which is a different thing from queueing and cannot be what someone
@@ -659,6 +661,7 @@ pub async fn replay(
     target: &Target,
     room: Option<&str>,
     query: &str,
+    no_wait: bool,
 ) -> Result<()> {
     let household = session.connection.household_id().await?;
     let history = session.connection.history(&household).await?;
@@ -670,7 +673,7 @@ pub async fn replay(
         "recently played item",
         "x2rock recent",
     )?;
-    replay_item(session, player, target, room, item).await
+    replay_item(session, player, target, room, item, no_wait).await
 }
 
 /// `x2rock keep`: remember what `group` is playing - the track, or with
@@ -773,7 +776,9 @@ pub async fn start_bookmark(
     query: &str,
 ) -> Result<String> {
     let (bookmark, _, _, cdudn) = resolve_bookmark(session, query).await?;
-    play_bookmark(session, player, target, &bookmark, &cdudn)
+    // Not waited for: a scene starts its groups one after another, and one
+    // slow service would hold up the rooms behind it.
+    play_bookmark(session, player, target, &bookmark, &cdudn, true)
         .await
         .map_err(|e| {
             if is_refusal(&e) {
@@ -796,6 +801,7 @@ pub async fn bookmark(
     target: &Target,
     query: &str,
     next: bool,
+    no_wait: bool,
 ) -> Result<()> {
     let (bookmark, service, token, cdudn) = resolve_bookmark(session, query).await?;
 
@@ -808,7 +814,7 @@ pub async fn bookmark(
             .await?;
         println!("{:<24} {}", target.name, bookmark.name);
     } else {
-        match play_bookmark(session, player, target, &bookmark, &cdudn).await {
+        match play_bookmark(session, player, target, &bookmark, &cdudn, no_wait).await {
             Ok(started) => println!("{:<24} {}{}", target.name, bookmark.name, started.suffix()),
             // The same rule `play_item` follows for a fresh search/browse
             // hit: a refusal means this is not queue material, most often

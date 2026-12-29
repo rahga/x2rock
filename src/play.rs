@@ -91,13 +91,9 @@ pub async fn play_item(
     kind: Option<&str>,
     id: &str,
     title: &str,
-    from_start: bool,
-    // Start at this track of an album or playlist, 1-based, with the rest of it
-    // queued around it: choosing a song in a playlist (issue #26). `None` is the
-    // first.
-    track: Option<u32>,
+    start: Start<'_>,
 ) -> Result<()> {
-    if track.is_some() && !kind.is_some_and(bookmarks::container_holds_tracks) {
+    if start.track.is_some() && !kind.is_some_and(bookmarks::container_holds_tracks) {
         bail!(
             "--track picks a track inside an album or a playlist, and {title:?} is {}. \
              Pass the album's or playlist's own id and its --kind.",
@@ -119,13 +115,10 @@ pub async fn play_item(
         );
     }
     // A chapter asked for by number is a place to start, so it is not resumed.
-    if !from_start && track.is_none() && kind.is_some_and(is_resumable) {
-        return play_resumed(session, room, service, token, id, title).await;
+    if !start.from_start && start.track.is_none() && kind.is_some_and(is_resumable) {
+        return play_resumed(session, room, service, token, id, title, start.no_wait).await;
     }
-    let how = match track {
-        Some(n) => Enqueue::PlayFrom(n),
-        None => Enqueue::Play,
-    };
+    let how = Enqueue::Play(start);
     play_one(session, room, service, token, kind, id, title, how).await
 }
 
@@ -149,6 +142,7 @@ pub async fn play_resumed(
     token: Option<&sonos::smapi::Token>,
     id: &str,
     title: &str,
+    no_wait: bool,
 ) -> Result<()> {
     let mut refreshed = None;
     let (resume, first) = sonos::smapi::resume_point(service, token, id, &mut refreshed)
@@ -173,7 +167,10 @@ pub async fn play_resumed(
         Some("track"),
         &chapter,
         title,
-        Enqueue::Play,
+        Enqueue::Play(Start {
+            no_wait,
+            ..Start::default()
+        }),
     )
     .await?;
     if offset == 0 {
@@ -208,7 +205,7 @@ pub async fn play_resumed(
 
 /// One playable leaf - a track, a stream, a radio program - by whichever route
 /// takes it: the queue, the room's own source, a stream, `loadContent`. `how`
-/// is [`Enqueue::Play`], or [`Enqueue::PlayFrom`] to start a container further in.
+/// is [`Enqueue::Play`], whose [`Start`] can be further into a container.
 #[allow(clippy::too_many_arguments)]
 pub async fn play_one(
     session: &session::Session,
@@ -218,7 +215,7 @@ pub async fn play_one(
     kind: Option<&str>,
     id: &str,
     title: &str,
-    how: Enqueue,
+    how: Enqueue<'_>,
 ) -> Result<()> {
     // A stream is never queue material, and a service with no type in the
     // player's list has no cdudn to build - `SA_RINCONNone` is not an account.
@@ -236,7 +233,7 @@ pub async fn play_one(
     // Only the queue can start a container further in. The fallbacks below
     // play it from its first track, which is not what was asked for.
     let further_in = match how {
-        Enqueue::PlayFrom(n) if n > 1 => Some(n),
+        Enqueue::Play(start) => start.track.filter(|n| *n > 1),
         _ => None,
     };
     let naming = Naming::of(service, token).filter(|_| !streamish);
@@ -380,7 +377,7 @@ pub async fn enqueue_item(
     id: &str,
     title: &str,
     kind: Option<&str>,
-    how: Enqueue,
+    how: Enqueue<'_>,
 ) -> Result<()> {
     let target = session::target(&session.groups, room)?;
     let (cdudn, sn) = (naming.cdudn.as_str(), naming.serial.as_deref());
@@ -403,9 +400,8 @@ pub async fn enqueue_item(
             bookmarks::service_didl(id, title, cdudn),
         ),
     };
-    let track = match how {
-        Enqueue::Play => None,
-        Enqueue::PlayFrom(n) => Some(n),
+    let start = match how {
+        Enqueue::Play(start) => start,
         Enqueue::End | Enqueue::Next => {
             let next = how == Enqueue::Next;
             let queued = upnp.add_to_queue(&uri, &didl, next).await?;
@@ -427,7 +423,7 @@ pub async fn enqueue_item(
             return Ok(());
         }
     };
-    let started = enqueue_and_play(session, &target, &upnp, &uri, &didl, track).await?;
+    let started = enqueue_and_play(session, &target, &upnp, &uri, &didl, start).await?;
     println!(
         "{} — {title} on {}{}",
         target.name,
@@ -440,20 +436,34 @@ pub async fn enqueue_item(
 /// What [`enqueue_item`] does with what it adds: the Sonos app's Play Now, Add
 /// to End of Queue and Play Next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Enqueue {
-    Play,
-    /// Play Now, starting at the Nth track (1-based) of the album or playlist
-    /// added, rather than its first.
-    PlayFrom(u32),
+pub enum Enqueue<'a> {
+    Play(Start<'a>),
     End,
     Next,
+}
+
+/// Where in an item a play starts, and whether the caller stays to see it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Start<'a> {
+    /// An audiobook from its first chapter, not where it was left off.
+    pub from_start: bool,
+    /// The Nth track (1-based) of the album or playlist, not its first.
+    pub track: Option<u32>,
+    /// That track's own id. The number counts the service's listing and the
+    /// player makes its own when it expands the container, so where the two
+    /// part it is the id that says which song was meant.
+    pub song: Option<&'a str>,
+    /// Return once the player has accepted the play, without waiting to see
+    /// it. For a caller that hears of a failure another way, or that would hold
+    /// other work up.
+    pub no_wait: bool,
 }
 
 /// One row of a `search` or `browse` listing, 1-based, and what to do with it.
 #[derive(Debug, Clone, Copy)]
 pub struct Pick {
     pub row: usize,
-    pub how: Enqueue,
+    pub how: Enqueue<'static>,
 }
 
 /// Add one item to the group's queue and play it from there: the shared body
@@ -470,11 +480,17 @@ pub async fn enqueue_and_play(
     upnp: &Upnp,
     uri: &str,
     didl: &str,
-    // The Nth of the tracks added to start at, 1-based; `None` is the first.
-    track: Option<u32>,
+    start: Start<'_>,
 ) -> Result<QueueStart> {
     let queued = upnp.add_to_queue(uri, didl, false).await?;
-    match start_queued(session, target, upnp, queued.nth(track.unwrap_or(1))).await {
+    let mut row = queued.nth(start.track.unwrap_or(1));
+    if let Some(song) = start.song.filter(|_| queued.added > 1) {
+        // Best effort: a queue that cannot be read leaves the number standing.
+        let found = upnp.row_of(song, row, &queued).await;
+        row = found.ok().flatten().unwrap_or(row);
+    }
+    match start_queued(session, target, upnp, row).await {
+        Ok(_) if start.no_wait => Ok(QueueStart::Starting),
         Ok((coordinator, events)) => {
             let rows = queued.first..queued.first + queued.added.max(1);
             watch_queued(&coordinator, events, target, rows).await
@@ -2262,6 +2278,7 @@ pub async fn replay_item(
     target: &Target,
     room: Option<&str>,
     item: &sonos::proto::HistoryItem,
+    no_wait: bool,
 ) -> Result<()> {
     let household = session.connection.household_id().await?;
     let linked = credentials::Credentials::load()?;
@@ -2301,8 +2318,10 @@ pub async fn replay_item(
         Some(&item.kind),
         &r.id.object_id,
         &item.name,
-        false,
-        None,
+        Start {
+            no_wait,
+            ..Start::default()
+        },
     )
     .await
 }

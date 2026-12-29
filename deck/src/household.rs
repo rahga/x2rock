@@ -1436,6 +1436,8 @@ async fn perform(
                 &target,
                 Some(&target.name),
                 &item,
+                // Not waited for: the room's pause and volume queue behind this.
+                true,
             ))
             .await
         }

@@ -1902,6 +1902,16 @@ impl Upnp {
         Ok(self.queue_items_from_didl(&didl)?.into_iter().next())
     }
 
+    /// The queue position, among the rows just `queued`, of the track with this
+    /// id: the one nearest `near`, since a playlist can hold a song twice.
+    /// `None` when no row within a page of it is that track.
+    pub async fn row_of(&self, id: &str, near: u32, queued: &Enqueued) -> Result<Option<u32>> {
+        let from = near.saturating_sub(PAGE / 2).max(queued.first);
+        let count = PAGE.min(queued.first + queued.added - from);
+        let (_, _, didl) = self.browse_page("Q:0", from - 1, count).await?;
+        nearest_row(&didl, id, near)
+    }
+
     /// The whole queue, up to [`MAX_QUEUE_ITEMS`].
     pub async fn queue(&self) -> Result<Queue> {
         let (items, total, update_id) = self
@@ -2613,6 +2623,25 @@ pub struct Enqueued {
     pub length: u32,
 }
 
+/// See [`Upnp::row_of`]. The rows' ids end in their queue position.
+fn nearest_row(didl: &str, id: &str, near: u32) -> Result<Option<u32>> {
+    let didl = Document::parse(didl).context("parsing queue DIDL-Lite")?;
+    Ok(didl
+        .descendants()
+        .filter(|n| n.has_tag_name("item"))
+        .filter(|item| {
+            child_text(*item, "res").is_some_and(|uri| crate::bookmarks::uri_is_of(uri, id))
+        })
+        .filter_map(|item| {
+            item.attribute("id")?
+                .rsplit('/')
+                .next()?
+                .parse::<u32>()
+                .ok()
+        })
+        .min_by_key(|row| row.abs_diff(near)))
+}
+
 impl Enqueued {
     /// The queue position of the `n`th track added, 1-based, kept within what
     /// was added: a number past the end starts the last track added, never one
@@ -2763,6 +2792,32 @@ fn eq_value_in(text: &str, eq_type: &str) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     /// Captured off a Beam by x2rock for Android TV (its fixture `GetEQ.SubGain.xml`).
+    /// Synthetic: rows as a Deezer playlist's look, the player having left out
+    /// the listing's second song, and with the first one in it twice.
+    #[test]
+    fn a_song_is_found_by_its_id_where_the_player_counts_differently() {
+        let row = |n: u32, id: &str| {
+            format!(
+                "<item id=\"Q:0/{n}\"><res>x-sonos-http:tr-flac%3a{id}.flac?sid=2&amp;sn=10</res></item>"
+            )
+        };
+        let didl = format!(
+            "<DIDL-Lite>{}{}{}{}</DIDL-Lite>",
+            row(5, "11"),
+            row(6, "33"),
+            row(7, "44"),
+            row(8, "11")
+        );
+        let find = |id: &str, near| nearest_row(&didl, id, near).unwrap();
+        // Third in the listing, so row 7 by its number; it is on row 6.
+        assert_eq!(find("tr-flac:33", 7), Some(6));
+        assert_eq!(find("tr-flac:11", 5), Some(5));
+        assert_eq!(find("tr-flac:11", 8), Some(8));
+        // The one left out, and an id that only begins another.
+        assert_eq!(find("tr-flac:22", 6), None);
+        assert_eq!(find("tr-flac:3", 6), None);
+    }
+
     #[test]
     fn a_numeric_eq_setting_reads_its_current_value() {
         let reply = include_str!("testdata/GetEQ.SubGain.xml");

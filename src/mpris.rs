@@ -133,6 +133,11 @@ struct RoomState {
     upnp_off: bool,
     /// See [`PLAYBACK_ERROR`].
     playback_error: Option<proto::PlaybackError>,
+    /// The player's last raw state was PLAYING; MPRIS calls buffering that too.
+    sounding: bool,
+    /// What the room fell back to after the error, once it stopped trying.
+    /// Something else loaded after that is what ends the error's say.
+    failed_on: Option<String>,
     /// What was last announced, so a change can be noticed rather than
     /// predicted - see [`RoomState::announce`].
     announced: Metadata,
@@ -311,9 +316,15 @@ impl RoomState {
         if let Some(mpris_status) = mpris_status {
             self.status = Some(mpris_status);
         }
-        // Not on BUFFERING: a failing queue buffers each track in turn.
-        if matches!(status.state(), Some("PLAYING" | "PAUSED")) {
-            self.playback_error = None;
+        if let Some(state) = status.state() {
+            self.sounding = state == "PLAYING";
+            // Not on BUFFERING: a failing queue buffers each track in turn.
+            if matches!(state, "PLAYING" | "PAUSED") {
+                self.playback_error = None;
+            }
+            if state != "IDLE" {
+                self.failed_on = None;
+            }
         }
         if let Some(position_millis) = status.position_millis {
             self.position_millis = position_millis;
@@ -355,6 +366,24 @@ impl RoomState {
     fn apply_error(&mut self, error: proto::PlaybackError) -> Vec<Property> {
         self.playback_error = Some(error.or_standing(self.playback_error.take()));
         self.announce().into_iter().collect()
+    }
+
+    /// Let go of an error the room has moved on from without playing: the TV
+    /// input, an emptied room, or something new loaded and not started.
+    ///
+    /// The room moves by itself first. Giving up on a TIDAL album, it went back
+    /// to the queue's first row within 0.02 s of the last error, so the first
+    /// thing it settles on is not a change (Media Room, 2026-12-29).
+    fn outlive_error(&mut self, container: Option<String>) {
+        if self.on_tv_input || self.no_source {
+            self.playback_error = None;
+        } else if self.playback_error.is_some() && self.status == Some(PlaybackStatus::Stopped) {
+            match &self.failed_on {
+                Some(before) if container.as_ref() != Some(before) => self.playback_error = None,
+                Some(_) => {}
+                None => self.failed_on = container,
+            }
+        }
     }
 
     fn loop_status(&self) -> LoopStatus {
@@ -463,7 +492,10 @@ impl RoomState {
         metadata.set(NIGHT_MODE, self.night_mode);
         metadata.set(ENHANCE_DIALOG, self.enhance_dialog);
         metadata.set(UPNP_OFF, Some(self.upnp_off));
-        let error = self.playback_error.as_ref().map(|e| e.sentence());
+        // Kept but not said over music: a track skipped inside an album that
+        // plays on can report itself after the next has started.
+        let error = self.playback_error.as_ref().filter(|_| !self.sounding);
+        let error = error.map(|e| e.sentence());
         metadata.set(PLAYBACK_ERROR, Some(error.unwrap_or_default()));
         metadata
     }
@@ -655,6 +687,10 @@ impl RoomPlayer {
             .is_some_and(|c| c.id.is_some() || c.name.is_some());
         state.no_source =
             meta.current_item.is_none() && !container_names_something && format.is_none();
+        state.outlive_error(meta.container.as_ref().map(|c| {
+            let id = c.id.as_ref().map(|id| id.object_id.as_str());
+            format!("{:?} {:?}", id, c.name)
+        }));
         state.announce().into_iter().collect()
     }
 
@@ -1024,6 +1060,31 @@ mod tests {
             "Couldn't play from TIDAL: lost the connection"
         );
         state.apply_playback(&status("PLAYING"));
+        assert_eq!(said(&state), "");
+
+        let error = || {
+            proto::playback_error(&serde_json::json!({
+                "_objectType": "playbackError", "serviceName": "TIDAL"
+            }))
+            .unwrap()
+        };
+        // Late, over the next song: not said, unless that stops too.
+        state.apply_error(error());
+        assert_eq!(said(&state), "");
+        state.apply_playback(&status("IDLE"));
+        assert_ne!(said(&state), "");
+        // The room falling back to its old queue is part of the failure.
+        state.outlive_error(Some("old queue".into()));
+        state.outlive_error(Some("old queue".into()));
+        assert_ne!(said(&state), "");
+        // Something loaded since is not.
+        state.outlive_error(Some("a station".into()));
+        assert_eq!(said(&state), "");
+        // Nor is the TV.
+        state.apply_error(error());
+        assert_ne!(said(&state), "");
+        state.on_tv_input = true;
+        state.outlive_error(None);
         assert_eq!(said(&state), "");
     }
 

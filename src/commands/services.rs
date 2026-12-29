@@ -1176,10 +1176,10 @@ async fn act_on_row(
     service: &sonos::smapi::Service,
     token: Option<&sonos::smapi::Token>,
     item: &sonos::smapi::Item,
-    how: Enqueue,
+    how: Enqueue<'_>,
 ) -> Result<()> {
     let kind = Some(item.item_type.as_str());
-    if how != Enqueue::Play {
+    if !matches!(how, Enqueue::Play(_)) {
         return queue_item(
             session?,
             room,
@@ -1210,8 +1210,7 @@ async fn act_on_row(
         kind,
         &item.id,
         &item.title,
-        false,
-        None,
+        Default::default(),
     )
     .await
 }

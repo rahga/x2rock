@@ -229,6 +229,8 @@ async fn run(cli: Cli) -> Result<()> {
             ref kind,
             from_start,
             track,
+            ref song,
+            no_wait,
         } => {
             return content::run_play_item(
                 cli.ip,
@@ -238,8 +240,12 @@ async fn run(cli: Cli) -> Result<()> {
                 kind.as_deref(),
                 id,
                 title.as_ref(),
-                from_start,
-                track,
+                x2rock::play::Start {
+                    from_start,
+                    track,
+                    song: song.as_deref(),
+                    no_wait,
+                },
             )
             .await;
         }
@@ -687,8 +693,12 @@ async fn run_session(cli: Cli, state: &mut State, session: &session::Session) ->
         Command::Keep { name, container } => {
             content::keep(session, &player, group, name, container).await?;
         }
-        Command::Bookmark { query, next } => {
-            content::bookmark(session, &player, &target, &query, next).await?;
+        Command::Bookmark {
+            query,
+            next,
+            no_wait,
+        } => {
+            content::bookmark(session, &player, &target, &query, next, no_wait).await?;
         }
         Command::Favorite { action, query } => match action {
             None => {
@@ -708,8 +718,8 @@ async fn run_session(cli: Cli, state: &mut State, session: &session::Session) ->
                 content::favorite_remove(&upnp, name.as_deref(), playing, json).await?;
             }
         },
-        Command::Replay { query } => {
-            content::replay(session, &player, &target, room, &query).await?;
+        Command::Replay { query, no_wait } => {
+            content::replay(session, &player, &target, room, &query, no_wait).await?;
         }
         Command::Playlist { query } => {
             content::playlist(session, &player, &target, &query).await?;

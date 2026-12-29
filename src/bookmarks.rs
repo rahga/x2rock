@@ -369,6 +369,27 @@ pub fn service_uri(object_id: &str, service_id: &str, account: Option<&str>) -> 
     )
 }
 
+/// Whether a queued row's URI plays this object id. The player writes the id
+/// after its own scheme, percent-encoded or not, and may add an extension:
+/// `x-sonos-http:tr-flac%3a63480986.flac?sid=2&…` (Deezer, office, 2026-12-29).
+pub fn uri_is_of(uri: &str, object_id: &str) -> bool {
+    let path = uri.split('?').next().unwrap_or_default();
+    let Some((_, path)) = path.split_once(':') else {
+        return false;
+    };
+    let plain = path.strip_prefix(object_id);
+    let encoded = || {
+        let id = prefixed_id("", object_id).to_ascii_lowercase();
+        path.to_ascii_lowercase()
+            .strip_prefix(&id)
+            .map(str::to_owned)
+    };
+    plain
+        .map(str::to_owned)
+        .or_else(encoded)
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+}
+
 /// A service's radio program as the Sonos app plays it: not a queue row but
 /// the transport's own source, under `x-sonosapi-radio` with `flags=0`.
 ///
