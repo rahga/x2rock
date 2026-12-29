@@ -467,6 +467,63 @@ pub struct PlaybackError {
     pub reason: Option<String>,
     pub track_name: Option<String>,
     pub service_name: Option<String>,
+    /// The queue it was playing from, where it was a queue.
+    pub queue_version: Option<String>,
+}
+
+impl PlaybackError {
+    /// The music service that failed, where the player names one. A direct
+    /// stream's error carries its URL's scheme there instead (`"https:"`).
+    pub fn service(&self) -> Option<&str> {
+        self.service_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty() && !s.ends_with(':'))
+    }
+
+    /// Why, in words, for the reasons seen from a real player.
+    pub fn why(&self) -> String {
+        match self.reason.as_deref().or(self.error_code.as_deref()) {
+            Some("ERROR_LOST_CONNECTION") => "lost the connection".into(),
+            Some("ERROR_CANT_REACH_SERVER") => "couldn't reach its server".into(),
+            Some("ERROR_NO_PLAYABLE_CONTENT" | "ERROR_PLAYBACK_NO_PLAYABLE_CONTENT") => {
+                "found nothing it could play".into()
+            }
+            Some(code) => code
+                .trim_start_matches("ERROR_")
+                .to_ascii_lowercase()
+                .replace('_', " "),
+            None => "no reason given".into(),
+        }
+    }
+
+    /// One line for a person: the service if it is named, else the track.
+    pub fn sentence(&self) -> String {
+        let why = self.why();
+        match (self.service(), self.track_name.as_deref()) {
+            (Some(service), _) => format!("Couldn't play from {service}: {why}"),
+            (None, Some(track)) => format!("Couldn't play {track:?}: {why}"),
+            (None, None) => format!("Couldn't play this: {why}"),
+        }
+    }
+
+    /// This error, or the `standing` one where this is only the player giving
+    /// up on the same queue. It fails each track by name, then sends a last
+    /// error naming nothing, which would bury the ones that say which service
+    /// it was (captured by x2rocktv off a lapsed Saavn account, 2026-10-23).
+    pub fn or_standing(self, standing: Option<PlaybackError>) -> PlaybackError {
+        match standing {
+            Some(old)
+                if old.service().is_some()
+                    && self.service().is_none()
+                    && self.track_name.is_none()
+                    && self.queue_version.is_some()
+                    && self.queue_version == old.queue_version =>
+            {
+                old
+            }
+            _ => self,
+        }
+    }
 }
 
 impl fmt::Display for PlaybackError {
@@ -1251,6 +1308,40 @@ mod tests {
         // Nor is a body that names no type - the partial statuses seen in the
         // wild carry no `_objectType` either.
         assert!(playback_error(&serde_json::json!({"positionMillis": 1})).is_none());
+    }
+
+    /// Both captured by x2rocktv off the office One SL, 2026-10-23: a lapsed
+    /// Saavn queue's per-track error, then the player giving up on it.
+    #[test]
+    fn a_queue_the_player_gives_up_on_still_names_the_service() {
+        let read = |s: &str| playback_error(&serde_json::from_str(s).unwrap()).unwrap();
+        let track = read(
+            r#"{"_objectType":"playbackError","errorCode":"ERROR_PLAYBACK_FAILED",
+                "reason":"ERROR_LOST_CONNECTION","queueVersion":"252","serviceId":164,
+                "serviceName":"Saavn","trackName":"God Mode"}"#,
+        );
+        let end = r#"{"_objectType":"playbackError",
+                "errorCode":"ERROR_PLAYBACK_NO_PLAYABLE_CONTENT",
+                "reason":"ERROR_NO_PLAYABLE_CONTENT","queueVersion":"252","serviceId":-1}"#;
+        let said = "Couldn't play from Saavn: lost the connection";
+        assert_eq!(track.sentence(), said);
+        assert_eq!(read(end).or_standing(Some(track.clone())).sentence(), said);
+        // Another queue's failure is its own, and so is one with none standing.
+        let other = read(&end.replace("252", "253")).or_standing(Some(track));
+        assert_eq!(
+            other.sentence(),
+            "Couldn't play this: found nothing it could play"
+        );
+        assert!(read(end).or_standing(None).service().is_none());
+        // A direct stream's "service" is a URL scheme.
+        let stream = read(
+            r#"{"_objectType":"playbackError","reason":"ERROR_CANT_REACH_SERVER",
+                "serviceName":"https:","trackName":"Chill"}"#,
+        );
+        assert_eq!(
+            stream.sentence(),
+            "Couldn't play \"Chill\": couldn't reach its server"
+        );
     }
 
     #[test]

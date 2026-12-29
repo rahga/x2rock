@@ -19,8 +19,8 @@ use crate::sonos::proto::HistoryItem;
 use crate::sonos::upnp::{self, Upnp};
 use crate::{bookmarks, catalogue, credentials, sonos};
 use x2rock::play::{
-    Enqueue, Naming, StreamStart, account_naming, article, enqueue_and_play, enqueue_item,
-    favorites_of, history_catalogue, is_refusal, mmss, play_item, playing_item,
+    Enqueue, Naming, QueueStart, StreamStart, account_naming, article, enqueue_and_play,
+    enqueue_item, favorites_of, history_catalogue, is_refusal, mmss, play_item, playing_item,
     refreshed_catalogue, refusal_was, replay_item, replayable, save_playing_favorite, stream_item,
     upnp_ip,
 };
@@ -276,7 +276,7 @@ async fn play_bookmark(
     target: &Target,
     bookmark: &bookmarks::Bookmark,
     cdudn: &str,
-) -> Result<()> {
+) -> Result<QueueStart> {
     let upnp = Upnp::new(upnp_ip(target, player.ip()));
     enqueue_and_play(
         session,
@@ -809,7 +809,7 @@ pub async fn bookmark(
         println!("{:<24} {}", target.name, bookmark.name);
     } else {
         match play_bookmark(session, player, target, &bookmark, &cdudn).await {
-            Ok(()) => println!("{:<24} {}", target.name, bookmark.name),
+            Ok(started) => println!("{:<24} {}{}", target.name, bookmark.name, started.suffix()),
             // The same rule `play_item` follows for a fresh search/browse
             // hit: a refusal means this is not queue material, most often
             // a Sonos Radio-style program with no discrete track to hold

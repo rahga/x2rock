@@ -177,6 +177,11 @@ the body.
   confirmation carries no options at all. Any type deserialized from both a reply and an event needs
   `Option` fields meaning "unchanged". All-false defaults once published a room as unable to play
   after every failed stream.
+- **A queue takes tracks it cannot play, and accepts the play.** Captured 2026-12-29 off the office
+  One SL with a lapsed TIDAL account: the player walks the rows, one `playbackError` each
+  (`ERROR_LOST_CONNECTION`, naming the service, track and `queueVersion`), and goes `IDLE` after five
+  of them, 4.5 s in. A lone track takes 1 s, and its `IDLE` arrives before its error. Nothing in them
+  says "subscription". So a queued play waits for one of its own rows to reach `PLAYING`.
 - **Liveness:** the player answers WebSocket Ping. The daemon pings every 30 s and treats 90 s of
   silence as a dead socket.
 - **`track.imageUrl` is served by the player** (`http://<ip>:1400/getaa?…`) and works directly as
@@ -1063,7 +1068,7 @@ MPRIS has no word for a group, a member's volume, a TV input or a live stream, s
 
 - `members`, `memberVolumes`, `muted`, `volumeLevel`, `fixedVolume`;
 - `canRepeat`, `canShuffle`, `canCrossfade`;
-- `noSource`;
+- `noSource`, `playbackError`;
 - `hasTvInput`, `onTvInput`, `inputFormat`;
 - `isLiveStream`, `stationName`, `streamInfo`;
 - `hasTrackId`, `queueVersion`, `upnpOff`, `nightMode`, `enhanceDialog`.

@@ -830,7 +830,7 @@ A failed `--json` command prints to **stderr** and exits non-zero:
 | `bad_stream_url` | `play-url` was given something that is not an `http`/`https` URL | null (only an http(s) URL can be a stream) |
 | `stream_did_not_play` | the player took the stream URL and the room is still idle 10s later — the stream is almost certainly dead, the room is fine | null (try a different stream) |
 | `stream_unverified` | the stream was loaded but the room's state could not be established for 10s — unknown, and *not* a verdict on the stream | **null** (the message says whether the room answered; act on that, do *not* try another stream) |
-| `playback_failed` | `play` or `play N` reached the room but it did not start — the player raised a playback error (an expired direct-stream URL, or a queued track its service will no longer serve; the message says which) or sat idle with nothing loaded | null (load a fresh source: `favorite`, `bookmark`, or a search; for a dead queued track, `play` another or `queue remove N`) |
+| `playback_failed` | the room was told to play but did not start — the player raised a playback error (an expired direct-stream URL, a queued track its service will no longer serve, or a service that plays nothing here, such as a lapsed subscription; the message says which) or sat idle | null (load a fresh source: `favorite`, `bookmark`, or a search; for a dead queued track, `play` another or `queue remove N`) |
 | `no_player` | speakers were known here but none answered — a rescan already ran and found **nothing at all** | **null** (likely powered off; see below) |
 | `unregistered_network` | this network has no known speakers — normal away from home, or before the first `discover` (the message then says so) | **null** (do *not* auto-scan; see below) |
 | `too_many_rooms` | several `-r` on a command that takes one | null (re-run with one `-r`) |
@@ -958,9 +958,11 @@ inference from a vague request:
 - **Some commands verify themselves, and the rest do not.** `play-url` and `stations --play` wait for
   the room to reach `PLAYING` and report one of four outcomes (see "Offer more than one, and keep
   going if one fails"). `play` (resume) and `play N` also wait, and fail with `playback_failed` when
-  the room does not start. Their confirmation is worth believing and their failure is an error with
-  a code. `favorite`, `playlist`, `bookmark`, `play-item` and `search`/`browse --play` do not wait
-  — confirm those yourself.
+  the room does not start. So do `bookmark`, `play-item` and `search`/`browse --play` when they put
+  the item in the queue: the message names the service. Retry once at most (a network fault
+  looks the same as a lapsed subscription), then **offer another service**; what was added stays in the queue, at the rows it gives. Their
+  confirmation is worth believing and their failure is an error with a code. `favorite`, `playlist`
+  and anything played as a direct stream do not wait — confirm those yourself.
 - **`play` (resume) self-heals an expired direct stream.** A room can hold a source that has gone
   stale - most often a **direct stream** whose signed URL has expired. Content the queue refuses is
   played as a direct stream (Amazon Music on a Prime account is the known case, and stderr says so

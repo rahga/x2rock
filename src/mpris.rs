@@ -131,6 +131,8 @@ struct RoomState {
     enhance_dialog: Option<bool>,
     /// The household's UPnP switch is known to be off - see [`UPNP_OFF`].
     upnp_off: bool,
+    /// See [`PLAYBACK_ERROR`].
+    playback_error: Option<proto::PlaybackError>,
     /// What was last announced, so a change can be noticed rather than
     /// predicted - see [`RoomState::announce`].
     announced: Metadata,
@@ -284,6 +286,10 @@ pub(crate) const STATION_NAME: &str = "x2rock:stationName";
 /// Blank counts as absent, matching `now --json`: a station between titles
 /// sends a few spaces, and an empty headline reads worse than saying nothing.
 pub(crate) const STREAM_INFO: &str = "x2rock:streamInfo";
+/// Why the room last failed to play something, as one sentence for a person,
+/// or "" once anything has played or been paused since. The player says so
+/// once, in an event, and MPRIS has nowhere else to put it.
+pub(crate) const PLAYBACK_ERROR: &str = "x2rock:playbackError";
 
 impl RoomState {
     /// Fold a `playbackStatus` body into the room, returning what MPRIS has to
@@ -304,6 +310,10 @@ impl RoomState {
         });
         if let Some(mpris_status) = mpris_status {
             self.status = Some(mpris_status);
+        }
+        // Not on BUFFERING: a failing queue buffers each track in turn.
+        if matches!(status.state(), Some("PLAYING" | "PAUSED")) {
+            self.playback_error = None;
         }
         if let Some(position_millis) = status.position_millis {
             self.position_millis = position_millis;
@@ -339,6 +349,12 @@ impl RoomState {
         }
         properties.extend(self.announce());
         properties
+    }
+
+    /// Fold a `playbackError` in; see [`PLAYBACK_ERROR`].
+    fn apply_error(&mut self, error: proto::PlaybackError) -> Vec<Property> {
+        self.playback_error = Some(error.or_standing(self.playback_error.take()));
+        self.announce().into_iter().collect()
     }
 
     fn loop_status(&self) -> LoopStatus {
@@ -447,6 +463,8 @@ impl RoomState {
         metadata.set(NIGHT_MODE, self.night_mode);
         metadata.set(ENHANCE_DIALOG, self.enhance_dialog);
         metadata.set(UPNP_OFF, Some(self.upnp_off));
+        let error = self.playback_error.as_ref().map(|e| e.sentence());
+        metadata.set(PLAYBACK_ERROR, Some(error.unwrap_or_default()));
         metadata
     }
 }
@@ -553,6 +571,10 @@ impl RoomPlayer {
     /// Fold a `playbackStatus` event in; returns the MPRIS properties to announce.
     pub fn apply_playback(&self, status: &proto::PlaybackStatus) -> Vec<Property> {
         self.state.lock().unwrap().apply_playback(status)
+    }
+
+    pub fn apply_error(&self, error: proto::PlaybackError) -> Vec<Property> {
+        self.state.lock().unwrap().apply_error(error)
     }
 
     /// Read the queue's real version over UPnP, and say so if it moved.
@@ -974,6 +996,35 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "queueVersion": "QV:00019" })).unwrap();
         state.apply_playback(&status);
         assert_eq!(state.queue_version, "164");
+    }
+
+    #[test]
+    fn a_playback_error_stands_until_something_plays() {
+        let mut state = RoomState::default();
+        let said = |state: &RoomState| match state.with_hints().get_value(PLAYBACK_ERROR) {
+            Some(zbus::zvariant::Value::Str(said)) => said.to_string(),
+            other => panic!("not a string: {other:?}"),
+        };
+        let status = |s: &str| -> proto::PlaybackStatus {
+            serde_json::from_value(serde_json::json!({
+                "playbackState": format!("PLAYBACK_STATE_{s}")
+            }))
+            .unwrap()
+        };
+        assert_eq!(said(&state), "");
+        let error = proto::playback_error(&serde_json::json!({
+            "_objectType": "playbackError", "reason": "ERROR_LOST_CONNECTION",
+            "serviceName": "TIDAL", "trackName": "Dreams"
+        }));
+        assert!(!state.apply_error(error.unwrap()).is_empty());
+        state.apply_playback(&status("BUFFERING"));
+        state.apply_playback(&status("IDLE"));
+        assert_eq!(
+            said(&state),
+            "Couldn't play from TIDAL: lost the connection"
+        );
+        state.apply_playback(&status("PLAYING"));
+        assert_eq!(said(&state), "");
     }
 
     /// The bug the raw-event capture of 2026-09-03/04 turned up. A body that

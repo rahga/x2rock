@@ -439,6 +439,7 @@ render, and any other consumer can read them the same way:
 | `x2rock:noSource` | nothing loaded at all — the app's *No content* |
 | `x2rock:hasTvInput` · `onTvInput` · `inputFormat` | a soundbar, whether it is on TV, and the format it is receiving ("Dolby Digital 5.1") |
 | `x2rock:isLiveStream` · `stationName` · `streamInfo` | a radio stream, its station, and its own now-playing text |
+| `x2rock:playbackError` | why the room last failed to play something ("Couldn't play from TIDAL: lost the connection"); empty once anything plays |
 | `x2rock:hasTrackId` | the current item has a real service track id — the gate for rating |
 | `x2rock:queueVersion` | changes whenever the queue changes, including from the Sonos app — read from UPnP, since the Control API has no such field |
 | `x2rock:upnpOff` | the household has UPnP switched off, so the queue, the TV input switch, tone and adding to the queue are refused; false when on *or* unknown. Followed live, as the Sonos app changes it |

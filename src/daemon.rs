@@ -994,11 +994,12 @@ async fn apply(
             // `playbackError` deserializes *cleanly* into a `PlaybackStatus`
             // whose every field is `None` - so unless it is told apart here it
             // folds in as "nothing changed" and the only notice that a stream
-            // died is thrown away. Logged rather than published: MPRIS has no
-            // property for "that did not play", and the journal is where the
-            // answer to "why did the music stop overnight" has to be.
+            // died is thrown away. Logged as well as published: the journal is
+            // where the answer to "why did the music stop overnight" has to be.
             if let Some(error) = proto::playback_error(&event.body) {
                 log(&format!("{}: playback failed: {error}", player.room));
+                let properties = player.apply_error(error);
+                announce(server, properties).await;
                 return Ok(());
             }
             let properties = player.apply_playback(&proto::PlaybackStatus::deserialize(body)?);

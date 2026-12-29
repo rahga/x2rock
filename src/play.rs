@@ -427,8 +427,13 @@ pub async fn enqueue_item(
             return Ok(());
         }
     };
-    enqueue_and_play(session, &target, &upnp, &uri, &didl, track).await?;
-    println!("{} — {title} on {}", target.name, service.name);
+    let started = enqueue_and_play(session, &target, &upnp, &uri, &didl, track).await?;
+    println!(
+        "{} — {title} on {}{}",
+        target.name,
+        service.name,
+        started.suffix()
+    );
     Ok(())
 }
 
@@ -456,6 +461,9 @@ pub struct Pick {
 /// URI and DIDL come from. The queue is made the current source first - after
 /// a station or line-in it is not, and `Seek` would fail with 701 - and the
 /// play goes to the coordinator, the one player that answers for the group.
+///
+/// Then it is watched until something it added plays: a queue takes tracks its
+/// service will not serve, and the play is accepted all the same.
 pub async fn enqueue_and_play(
     session: &session::Session,
     target: &Target,
@@ -464,10 +472,13 @@ pub async fn enqueue_and_play(
     didl: &str,
     // The Nth of the tracks added to start at, 1-based; `None` is the first.
     track: Option<u32>,
-) -> Result<()> {
+) -> Result<QueueStart> {
     let queued = upnp.add_to_queue(uri, didl, false).await?;
     match start_queued(session, target, upnp, queued.nth(track.unwrap_or(1))).await {
-        Ok(()) => Ok(()),
+        Ok((coordinator, events)) => {
+            let rows = queued.first..queued.first + queued.added.max(1);
+            watch_queued(&coordinator, events, target, rows).await
+        }
         // **The queue took it and then would not play it.** `AddURIToQueue` is
         // not the only way the player says "this is not queue material" - a
         // live radio station is *accepted* by it (iHeartRadio's
@@ -536,18 +547,223 @@ pub fn refusal_was(e: &anyhow::Error) -> &'static str {
 /// Point the group at the queue and start the row that was just added. Split
 /// out of [`enqueue_and_play`] so the failure of *any* of its three steps is
 /// one thing the caller can act on.
-pub async fn start_queued(
+///
+/// Hands back the coordinator and its events, listened to since before the play
+/// was sent: a failure can overtake the play's own reply.
+async fn start_queued(
     session: &session::Session,
     target: &Target,
     upnp: &Upnp,
-    length: u32,
-) -> Result<()> {
+    row: u32,
+) -> Result<(Connection, Events)> {
     if !upnp.playing_from_queue().await? {
         upnp.use_queue(&target.coordinator_id).await?;
     }
-    upnp.seek_track(length).await?;
     let coordinator = session::coordinator(session, target).await?;
-    coordinator.playback(&target.group_id, "play").await
+    let events = coordinator.events();
+    // Best effort: with no events the watch still reads the state once, and a
+    // refusal here is no verdict on the content.
+    let _ = coordinator
+        .subscribe_group("playback:1", &target.group_id)
+        .await;
+    upnp.seek_track(row).await?;
+    coordinator.playback(&target.group_id, "play").await?;
+    Ok((coordinator, events))
+}
+
+type Events = tokio::sync::broadcast::Receiver<std::sync::Arc<sonos::proto::Event>>;
+
+/// How far a queued play got. A failure is an error instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueStart {
+    Playing,
+    /// Still buffering when the wait ran out, with nothing said against it.
+    Starting,
+}
+
+impl QueueStart {
+    /// What follows the title, in the words `report_started` uses.
+    pub fn suffix(self) -> &'static str {
+        match self {
+            QueueStart::Playing => "",
+            QueueStart::Starting => " (starting)",
+        }
+    }
+}
+
+/// Wait for a row just added to play, or for the player to give up on them.
+///
+/// Measured on Media Room, 2026-12-29: a good track plays about half a second
+/// after the play is answered. A lapsed TIDAL account fails a lone track in one
+/// second, and an album in five, one named error per track as the player walks
+/// it. One missing track is therefore not a failed album.
+async fn watch_queued(
+    player: &Connection,
+    mut events: Events,
+    target: &Target,
+    rows: std::ops::Range<u32>,
+) -> Result<QueueStart> {
+    use tokio::sync::broadcast::error::RecvError;
+    let mut watch = QueueWatch::new(rows.clone());
+    let deadline = tokio::time::Instant::now() + STREAM_START;
+    let mut verdict = None;
+    while verdict.is_none() {
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(Ok(event)) => {
+                if event.namespace == "playback:1"
+                    && event.group_id.as_deref() == Some(target.group_id.as_str())
+                {
+                    verdict = watch.hear(&event.body);
+                }
+                if event.kind == sonos::proto::Event::LOST {
+                    break;
+                }
+            }
+            Ok(Err(RecvError::Lagged(_))) => {}
+            Ok(Err(RecvError::Closed)) | Err(_) => break,
+        }
+    }
+    let verdict = match verdict {
+        Some(verdict) => verdict,
+        None => {
+            let status = player
+                .playback_status(&target.group_id)
+                .await
+                .with_context(|| {
+                    format!(
+                        "{} was told to play, but whether it did could not be read",
+                        target.name
+                    )
+                })?;
+            watch.at_deadline(&status)
+        }
+    };
+    match verdict {
+        Heard::Playing => {
+            if let Some(error) = &watch.error {
+                eprintln!(
+                    "x2rock: {} skipped what it could not play ({error})",
+                    target.name
+                );
+            }
+            Ok(QueueStart::Playing)
+        }
+        Heard::Starting => Ok(QueueStart::Starting),
+        Heard::Failed => Err(watch.failure(&target.name)),
+    }
+}
+
+/// What the player's `playback:1` events say about rows just queued.
+struct QueueWatch {
+    rows: std::ops::Range<u32>,
+    /// The room has been on one of `rows`. Until then its events are about what
+    /// it was on before: a subscribe is answered with that state.
+    reached: bool,
+    state: Option<String>,
+    row: Option<u32>,
+    error: Option<sonos::proto::PlaybackError>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Heard {
+    Playing,
+    Starting,
+    Failed,
+}
+
+impl QueueWatch {
+    fn new(rows: std::ops::Range<u32>) -> Self {
+        Self {
+            rows,
+            reached: false,
+            state: None,
+            row: None,
+            error: None,
+        }
+    }
+
+    fn hear(&mut self, body: &serde_json::Value) -> Option<Heard> {
+        // Tested for first: an error reads cleanly as an empty status.
+        if let Some(error) = sonos::proto::playback_error(body) {
+            if self.reached {
+                self.error = Some(error.or_standing(self.error.take()));
+            }
+        } else if let Ok(status) =
+            <sonos::proto::PlaybackStatus as serde::Deserialize>::deserialize(body)
+        {
+            self.read(&status);
+        }
+        self.settled()
+    }
+
+    fn read(&mut self, status: &sonos::proto::PlaybackStatus) {
+        if status.item_id.is_some() {
+            self.row = status.queue_position();
+        }
+        if let Some(state) = status.state() {
+            self.state = Some(state.to_string());
+        }
+        self.reached |= self.on_rows();
+    }
+
+    fn on_rows(&self) -> bool {
+        self.row.is_some_and(|row| self.rows.contains(&row))
+    }
+
+    /// Decided either way, or `None` to keep listening. The error and the state
+    /// it left behind arrive in either order. With repeat on, a queue that
+    /// fails wraps round and plays the room's own older rows, which is a
+    /// failure of these ones.
+    fn settled(&self) -> Option<Heard> {
+        match self.state.as_deref() {
+            Some("PLAYING") if self.on_rows() => Some(Heard::Playing),
+            Some("BUFFERING") | None => None,
+            Some(_) => (self.reached && self.error.is_some()).then_some(Heard::Failed),
+        }
+    }
+
+    fn at_deadline(&mut self, status: &sonos::proto::PlaybackStatus) -> Heard {
+        self.read(status);
+        self.settled().unwrap_or(match self.state.as_deref() {
+            // Ten seconds of failing its way down the queue is not starting.
+            _ if self.error.is_some() => Heard::Failed,
+            Some("IDLE" | "STOPPED") => Heard::Failed,
+            _ => Heard::Starting,
+        })
+    }
+
+    fn failure(&self, room: &str) -> anyhow::Error {
+        let what = match &self.error {
+            Some(error) if error.service().is_some() => format!(
+                "{}. A lapsed subscription fails this way, and so does a network fault",
+                error.sentence()
+            ),
+            Some(error) => error.sentence(),
+            None => format!(
+                "Asked to play, but still idle {}s later, with no error from the player",
+                STREAM_START.as_secs()
+            ),
+        };
+        let now = match self.state.as_deref() {
+            Some("PLAYING") => "The room went on to something else in its queue.",
+            Some("BUFFERING") => "The room is still trying the rest.",
+            _ => "Nothing is playing now.",
+        };
+        let last = self.rows.end - 1;
+        let (at, range) = match self.rows.start == last {
+            true => ("row", last.to_string()),
+            false => ("rows", format!("{}-{last}", self.rows.start)),
+        };
+        hint::Hint::new(
+            format!(
+                "{room}: {what}. {now} It is still in the queue, at {at} {range}; \
+                 `queue remove {range}` takes it out."
+            ),
+            hint::Code::PlaybackFailed,
+            None,
+        )
+        .into()
+    }
 }
 
 /// How an enqueue names the account that owns the item: the cdudn in its DIDL
@@ -1300,6 +1516,7 @@ pub fn refused_play(e: &anyhow::Error) -> Option<sonos::proto::PlaybackError> {
         reason: api.reason.clone(),
         track_name: None,
         service_name: None,
+        queue_version: None,
     })
 }
 
@@ -2088,4 +2305,132 @@ pub async fn replay_item(
         None,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn status(state: &str, row: u32) -> Value {
+        json!({"_objectType": "playbackStatus", "itemId": row.to_string(),
+               "playbackState": format!("PLAYBACK_STATE_{state}")})
+    }
+
+    fn dead(track: &str) -> Value {
+        json!({"_objectType": "playbackError", "errorCode": "ERROR_PLAYBACK_FAILED",
+               "queueVersion": "280", "reason": "ERROR_LOST_CONNECTION", "serviceId": 174,
+               "serviceName": "TIDAL", "trackName": track})
+    }
+
+    /// Every verdict in turn, stopping at the first.
+    fn hear(rows: std::ops::Range<u32>, bodies: &[Value]) -> (QueueWatch, usize, Option<Heard>) {
+        let mut watch = QueueWatch::new(rows);
+        for (at, body) in bodies.iter().enumerate() {
+            if let Some(heard) = watch.hear(body) {
+                return (watch, at, Some(heard));
+            }
+        }
+        (watch, bodies.len(), None)
+    }
+
+    /// The order captured off Media Room on 2026-12-29 with a lapsed TIDAL
+    /// account, shortened to two of its tracks and trimmed to the fields read.
+    #[test]
+    fn a_dead_album_fails_when_the_player_gives_up_and_names_the_service() {
+        let (watch, at, heard) = hear(
+            2..13,
+            &[
+                status("PAUSED", 1),
+                status("BUFFERING", 2),
+                status("BUFFERING", 3),
+                dead("Second Hand News"),
+                status("BUFFERING", 4),
+                dead("Dreams"),
+                status("IDLE", 1),
+            ],
+        );
+        assert_eq!((at, heard), (6, Some(Heard::Failed)));
+        let error = watch.failure("Media Room");
+        assert_eq!(hint::of(&error).0, hint::Code::PlaybackFailed);
+        // Not a refusal: there is nothing to gain by streaming it instead.
+        assert!(!is_refusal(&error));
+        let said = error.to_string();
+        assert!(said.contains("Couldn't play from TIDAL: lost the connection"));
+        assert!(said.contains("Nothing is playing now"));
+        assert!(said.contains("`queue remove 2-12`"), "{said}");
+    }
+
+    /// Same capture, one track over a playing room: the old song's PLAYING
+    /// comes first, and here the idle state arrives before its error.
+    #[test]
+    fn a_dead_track_over_a_playing_room_is_not_mistaken_for_the_old_song() {
+        let bodies = [
+            status("PLAYING", 13),
+            status("PLAYING", 13),
+            status("BUFFERING", 14),
+            status("IDLE", 1),
+            dead("Second Hand News"),
+        ];
+        let (watch, at, heard) = hear(14..15, &bodies);
+        assert_eq!((at, heard), (4, Some(Heard::Failed)));
+        assert!(watch.failure("Den").to_string().contains("at row 14;"));
+    }
+
+    #[test]
+    fn a_track_that_plays_is_a_success_and_so_is_an_album_missing_one() {
+        let good = [
+            status("IDLE", 1),
+            status("BUFFERING", 13),
+            status("PLAYING", 13),
+        ];
+        assert_eq!(hear(13..14, &good).2, Some(Heard::Playing));
+        let gap = [
+            status("BUFFERING", 2),
+            status("BUFFERING", 3),
+            dead("Pulled"),
+            status("PLAYING", 3),
+        ];
+        assert_eq!(hear(2..13, &gap).2, Some(Heard::Playing));
+    }
+
+    /// Synthetic, from P-19's account of a room with repeat on.
+    #[test]
+    fn wrapping_round_to_the_rooms_own_queue_is_a_failure() {
+        let bodies = [
+            status("BUFFERING", 5),
+            dead("Lone"),
+            status("BUFFERING", 1),
+            status("PLAYING", 1),
+        ];
+        let (watch, _, heard) = hear(5..6, &bodies);
+        assert_eq!(heard, Some(Heard::Failed));
+        let said = watch.failure("Den").to_string();
+        assert!(said.contains("went on to something else"), "{said}");
+    }
+
+    #[test]
+    fn an_error_from_before_the_new_rows_is_not_theirs() {
+        let bodies = [
+            status("IDLE", 1),
+            dead("Older"),
+            status("BUFFERING", 2),
+            status("PLAYING", 2),
+        ];
+        let (watch, _, heard) = hear(2..3, &bodies);
+        assert_eq!(heard, Some(Heard::Playing));
+        assert!(watch.error.is_none());
+    }
+
+    #[test]
+    fn at_the_deadline_only_a_quiet_buffer_is_still_starting() {
+        let read = |state| serde_json::from_value(status(state, 2)).unwrap();
+        let after = |bodies: &[Value], state| hear(2..4, bodies).0.at_deadline(&read(state));
+        let quiet = [status("BUFFERING", 2)];
+        assert_eq!(after(&quiet, "BUFFERING"), Heard::Starting);
+        assert_eq!(after(&quiet, "PLAYING"), Heard::Playing);
+        assert_eq!(after(&quiet, "IDLE"), Heard::Failed);
+        let failing = [status("BUFFERING", 2), dead("One")];
+        assert_eq!(after(&failing, "BUFFERING"), Heard::Failed);
+    }
 }
