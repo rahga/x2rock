@@ -1029,6 +1029,9 @@ impl App {
         .collect();
 
         let (title, subtitle) = match (&info.track_name, &info.stream_info) {
+            _ if info.failure.is_some() && !tv && !info.alarm_ringing => {
+                (info.failure.clone().unwrap_or_default(), String::new())
+            }
             (Some(track), _) => (
                 track.clone(),
                 model::track_line(

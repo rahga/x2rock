@@ -377,16 +377,14 @@ pub fn uri_is_of(uri: &str, object_id: &str) -> bool {
     let Some((_, path)) = path.split_once(':') else {
         return false;
     };
-    let plain = path.strip_prefix(object_id);
-    let encoded = || {
-        let id = prefixed_id("", object_id).to_ascii_lowercase();
-        path.to_ascii_lowercase()
-            .strip_prefix(&id)
-            .map(str::to_owned)
-    };
-    plain
-        .map(str::to_owned)
-        .or_else(encoded)
+    let encoded = http::urlencode(object_id);
+    path.strip_prefix(object_id)
+        .or_else(|| {
+            // The hex's case is the player's choice.
+            let head = path.get(..encoded.len())?;
+            head.eq_ignore_ascii_case(&encoded)
+                .then(|| &path[encoded.len()..])
+        })
         .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
 }
 

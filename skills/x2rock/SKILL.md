@@ -959,7 +959,8 @@ inference from a vague request:
   the room to reach `PLAYING` and report one of four outcomes (see "Offer more than one, and keep
   going if one fails"). `play` (resume) and `play N` also wait, and fail with `playback_failed` when
   the room does not start. So do `bookmark`, `play-item` and `search`/`browse --play` when they put
-  the item in the queue (`--no-wait` skips it): the message names the service. Retry once at most (a network fault
+  the item in the queue: the message names the service. (`play-item`, `bookmark` and `replay` take
+  `--no-wait` to skip it; `search` and `browse` do not.) Retry once at most (a network fault
   looks the same as a lapsed subscription), then **offer another service**; what was added stays in the queue, at the rows it gives. Their
   confirmation is worth believing and their failure is an error with a code. `favorite`, `playlist`
   and anything played as a direct stream do not wait — confirm those yourself.

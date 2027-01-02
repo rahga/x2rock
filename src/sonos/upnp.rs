@@ -1843,11 +1843,7 @@ impl Upnp {
             .filter(|n| n.has_tag_name("item"))
             .map(|item| {
                 let child = |name: &str| child_text(item, name).map(str::to_owned);
-                let index = item
-                    .attribute("id")
-                    .and_then(|id| id.rsplit('/').next())
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or(0);
+                let index = queue_row(item).unwrap_or(0);
                 let duration = item
                     .children()
                     .find(|c| c.has_tag_name("res"))
@@ -1906,6 +1902,12 @@ impl Upnp {
     /// id: the one nearest `near`, since a playlist can hold a song twice.
     /// `None` when no row within a page of it is that track.
     pub async fn row_of(&self, id: &str, near: u32, queued: &Enqueued) -> Result<Option<u32>> {
+        // Nearly always right as it stands, and one row is quick to read; the
+        // music waits for this.
+        let (_, _, didl) = self.browse_page("Q:0", near - 1, 1).await?;
+        if let Some(row) = nearest_row(&didl, id, near)? {
+            return Ok(Some(row));
+        }
         let from = near.saturating_sub(PAGE / 2).max(queued.first);
         let count = PAGE.min(queued.first + queued.added - from);
         let (_, _, didl) = self.browse_page("Q:0", from - 1, count).await?;
@@ -2623,7 +2625,12 @@ pub struct Enqueued {
     pub length: u32,
 }
 
-/// See [`Upnp::row_of`]. The rows' ids end in their queue position.
+/// A queue row's position, which its id ends in: `Q:0/5`.
+fn queue_row(item: roxmltree::Node) -> Option<u32> {
+    item.attribute("id")?.rsplit('/').next()?.parse().ok()
+}
+
+/// See [`Upnp::row_of`].
 fn nearest_row(didl: &str, id: &str, near: u32) -> Result<Option<u32>> {
     let didl = Document::parse(didl).context("parsing queue DIDL-Lite")?;
     Ok(didl
@@ -2632,13 +2639,7 @@ fn nearest_row(didl: &str, id: &str, near: u32) -> Result<Option<u32>> {
         .filter(|item| {
             child_text(*item, "res").is_some_and(|uri| crate::bookmarks::uri_is_of(uri, id))
         })
-        .filter_map(|item| {
-            item.attribute("id")?
-                .rsplit('/')
-                .next()?
-                .parse::<u32>()
-                .ok()
-        })
+        .filter_map(queue_row)
         .min_by_key(|row| row.abs_diff(near)))
 }
 
@@ -2791,7 +2792,6 @@ fn eq_value_in(text: &str, eq_type: &str) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
-    /// Captured off a Beam by x2rock for Android TV (its fixture `GetEQ.SubGain.xml`).
     /// Synthetic: rows as a Deezer playlist's look, the player having left out
     /// the listing's second song, and with the first one in it twice.
     #[test]
@@ -2818,6 +2818,7 @@ mod tests {
         assert_eq!(find("tr-flac:3", 6), None);
     }
 
+    /// Captured off a Beam by x2rock for Android TV (its fixture `GetEQ.SubGain.xml`).
     #[test]
     fn a_numeric_eq_setting_reads_its_current_value() {
         let reply = include_str!("testdata/GetEQ.SubGain.xml");

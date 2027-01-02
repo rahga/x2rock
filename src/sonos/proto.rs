@@ -543,6 +543,77 @@ impl fmt::Display for PlaybackError {
     }
 }
 
+/// Why a room is silent, for as long as that is true: its last
+/// [`PlaybackError`], held against everything the room reports since.
+///
+/// The player says it once, in an event, and takes nothing back; when it stops
+/// being the answer is worked out here, for the daemon and the deck alike.
+#[derive(Debug, Clone, Default)]
+pub struct StandingError {
+    error: Option<PlaybackError>,
+    /// The last raw state, without its prefix.
+    state: Option<String>,
+    /// What the room fell back to after the error, once it stopped trying.
+    fell_back_to: Option<String>,
+}
+
+impl StandingError {
+    /// The player failed to play something. Over music it is not kept: a track
+    /// skipped inside an album can be reported after the next has started, and
+    /// nothing about it explains a silence that comes later.
+    pub fn raised(&mut self, error: PlaybackError) {
+        if self.state.as_deref() != Some("PLAYING") {
+            self.error = Some(error.or_standing(self.error.take()));
+        }
+    }
+
+    /// The room's state, as [`PlaybackStatus::state`] gives it.
+    ///
+    /// Buffering ends an error only from a stop, where it is a new attempt: a
+    /// queue failing its way down buffers each track in turn and goes idle only
+    /// when it gives up (Media Room, 2026-12-29).
+    pub fn state(&mut self, state: &str) {
+        let stopped = matches!(self.state.as_deref(), Some("IDLE" | "STOPPED"));
+        if matches!(state, "PLAYING" | "PAUSED") || (state == "BUFFERING" && stopped) {
+            self.error = None;
+        }
+        if !matches!(state, "IDLE" | "STOPPED") {
+            self.fell_back_to = None;
+        }
+        self.state = Some(state.to_string());
+    }
+
+    /// What the room has loaded. It lets go of an error the room has moved on
+    /// from without playing: the TV input, an emptied room, or something new
+    /// loaded and not started.
+    ///
+    /// The room moves by itself first. Giving up on a TIDAL album, it went back
+    /// to the queue's first row within 0.02 s of the last error, so the first
+    /// thing it settles on is not a change (Media Room, 2026-12-29).
+    pub fn loaded(&mut self, meta: &MetadataStatus) {
+        if meta.input_format().is_some() || meta.nothing_loaded() {
+            self.error = None;
+        }
+        if self.error.is_none() || !matches!(self.state.as_deref(), Some("IDLE" | "STOPPED")) {
+            return;
+        }
+        let container = meta.container.as_ref().map(|c| {
+            let id = c.id.as_ref().map(|id| id.object_id.as_str());
+            format!("{id:?} {:?}", c.name)
+        });
+        match &self.fell_back_to {
+            Some(before) if container.as_ref() != Some(before) => self.error = None,
+            Some(_) => {}
+            None => self.fell_back_to = container,
+        }
+    }
+
+    /// The error as one line for a person, while it stands.
+    pub fn sentence(&self) -> Option<String> {
+        self.error.as_ref().map(PlaybackError::sentence)
+    }
+}
+
 /// A `playback:1` body read as an error, or `None` if it is a status.
 ///
 /// The namespace carries both shapes and only `_objectType` tells them apart.
@@ -639,6 +710,16 @@ impl MetadataStatus {
     /// which makes its presence the answer to "is this the TV?".
     pub fn input_format(&self) -> Option<&HomeTheaterFormat> {
         self.container.as_ref()?.ht_input_format.as_ref()
+    }
+
+    /// Nothing is loaded: no item and no container. A URL stream has no item
+    /// but names its host in the container; the TV input has no item but its
+    /// format in the container; only an emptied room has neither.
+    pub fn nothing_loaded(&self) -> bool {
+        let named = |c: &Container| c.id.is_some() || c.name.is_some();
+        self.current_item.is_none()
+            && !self.container.as_ref().is_some_and(named)
+            && self.input_format().is_none()
     }
 
     /// [`stream_info`](Self::stream_info) trimmed, and `None` when that
@@ -1271,6 +1352,73 @@ mod tests {
     /// `PlaybackStatus` is optional and none of them appears here, so one
     /// parses perfectly and says "nothing changed" while carrying the only
     /// notice that the music stopped.
+    fn tidal_error() -> PlaybackError {
+        playback_error(&serde_json::json!({
+            "_objectType": "playbackError", "serviceName": "TIDAL"
+        }))
+        .unwrap()
+    }
+
+    fn loaded(container: &str) -> MetadataStatus {
+        serde_json::from_value(serde_json::json!({ "container": { "name": container } })).unwrap()
+    }
+
+    #[test]
+    fn an_error_stands_while_its_queue_fails_and_until_the_next_attempt() {
+        let mut standing = StandingError::default();
+        // As captured: each track buffers and fails, then the room gives up.
+        standing.state("BUFFERING");
+        standing.raised(tidal_error());
+        standing.state("BUFFERING");
+        assert!(standing.sentence().is_some());
+        standing.raised(tidal_error());
+        standing.state("IDLE");
+        assert!(standing.sentence().is_some());
+        // Something else picked: that is what the room is doing now.
+        standing.state("BUFFERING");
+        assert_eq!(standing.sentence(), None);
+        // And a lone track's error, which comes after its idle.
+        standing.state("IDLE");
+        standing.raised(tidal_error());
+        assert!(standing.sentence().is_some());
+        standing.state("PLAYING");
+        assert_eq!(standing.sentence(), None);
+    }
+
+    #[test]
+    fn an_error_heard_over_music_is_not_blamed_when_the_music_ends() {
+        let mut standing = StandingError::default();
+        standing.state("PLAYING");
+        standing.raised(tidal_error());
+        standing.state("IDLE");
+        assert_eq!(standing.sentence(), None);
+    }
+
+    #[test]
+    fn an_error_outlives_the_rooms_own_fallback_and_nothing_else() {
+        let failed = || {
+            let mut standing = StandingError::default();
+            standing.state("IDLE");
+            standing.raised(tidal_error());
+            standing.loaded(&loaded("old queue"));
+            standing.loaded(&loaded("old queue"));
+            assert!(standing.sentence().is_some());
+            standing
+        };
+        let mut standing = failed();
+        standing.loaded(&loaded("a station"));
+        assert_eq!(standing.sentence(), None);
+
+        let mut standing = failed();
+        standing.loaded(&serde_json::from_value(serde_json::json!({})).unwrap());
+        assert_eq!(standing.sentence(), None, "an emptied room");
+
+        let mut standing = failed();
+        let tv = serde_json::json!({ "container": { "htInputFormat": {} } });
+        standing.loaded(&serde_json::from_value(tv).unwrap());
+        assert_eq!(standing.sentence(), None, "the TV");
+    }
+
     #[test]
     fn a_playback_error_is_told_apart_from_a_status() {
         let body: serde_json::Value = serde_json::from_str(

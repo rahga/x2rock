@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use x2rock::sonos::proto::{
-    Groups, MetadataStatus, PlayModes, PlaybackActions, PlaybackStatus, Volume,
+    Groups, MetadataStatus, PlayModes, PlaybackActions, PlaybackStatus, StandingError, Volume,
 };
 
 /// One group's live state, folded from its events. A field an event leaves
@@ -25,6 +25,8 @@ pub struct GroupLive {
     pub sleep_ends_at: Option<Instant>,
     /// Moves whenever the queue changes, as `playback:1` pushes it.
     pub queue_version: Option<String>,
+    /// Why the room is silent, if the player has said.
+    pub failure: StandingError,
 }
 
 /// `PT0H15M0S` as a duration: the sleep timer's `remainingTimeDuration`.
@@ -79,6 +81,9 @@ impl GroupLive {
         if let Some(state) = &status.playback_state {
             self.state = Some(state.clone());
         }
+        if let Some(state) = status.state() {
+            self.failure.state(state);
+        }
         if let Some(position) = status.position_millis {
             self.position_ms = position;
             self.position_at = Some(now);
@@ -92,6 +97,11 @@ impl GroupLive {
         if let Some(version) = &status.queue_version {
             self.queue_version = Some(version.clone());
         }
+    }
+
+    pub fn apply_metadata(&mut self, meta: MetadataStatus) {
+        self.failure.loaded(&meta);
+        self.metadata = Some(meta);
     }
 
     pub fn playing(&self) -> bool {
@@ -218,6 +228,8 @@ pub struct RoomInfo {
     pub alarm_ringing: bool,
     pub muted: bool,
     pub service: Option<String>,
+    /// Why it is silent: said in place of the track the room fell back to.
+    pub failure: Option<String>,
 }
 
 impl RoomInfo {
@@ -251,6 +263,7 @@ impl RoomInfo {
             service: container
                 .and_then(|c| c.service.as_ref())
                 .and_then(|s| s.name.clone()),
+            failure: live.failure.sentence(),
         }
     }
 
@@ -279,6 +292,9 @@ pub fn room_row_lines(info: &RoomInfo, state: Option<&str>) -> Vec<String> {
             info.input_format.clone()
         };
         return [first].into_iter().chain(info.source.clone()).collect();
+    }
+    if let Some(failure) = &info.failure {
+        return vec![failure.clone()];
     }
     if let Some(name) = &info.track_name {
         let second = info
@@ -598,6 +614,32 @@ mod tests {
             room_row_lines(&RoomInfo::default(), Some("PLAYBACK_STATE_IDLE")),
             ["Nothing playing"]
         );
+    }
+
+    #[test]
+    fn a_room_that_failed_says_why_in_place_of_what_it_fell_back_to() {
+        let mut live = GroupLive::default();
+        let status = |state: &str| -> PlaybackStatus {
+            serde_json::from_value(serde_json::json!({ "playbackState": state })).unwrap()
+        };
+        live.apply_playback(&status("PLAYBACK_STATE_IDLE"), Instant::now());
+        live.failure.raised(
+            x2rock::sonos::proto::playback_error(&serde_json::json!({
+                "_objectType": "playbackError", "reason": "ERROR_LOST_CONNECTION",
+                "serviceName": "TIDAL"
+            }))
+            .unwrap(),
+        );
+        let old = serde_json::json!({ "currentItem": { "track": { "name": "Hot House" } } });
+        live.apply_metadata(serde_json::from_value(old).unwrap());
+        let lines =
+            |live: &GroupLive| room_row_lines(&RoomInfo::from_live(live), live.state.as_deref());
+        assert_eq!(
+            lines(&live),
+            ["Couldn't play from TIDAL: lost the connection"]
+        );
+        live.apply_playback(&status("PLAYBACK_STATE_PLAYING"), Instant::now());
+        assert_eq!(lines(&live), ["Hot House"]);
     }
 
     #[test]

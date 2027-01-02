@@ -230,6 +230,7 @@ async fn run(cli: Cli) -> Result<()> {
             from_start,
             track,
             ref song,
+            ref song_title,
             no_wait,
         } => {
             return content::run_play_item(
@@ -243,7 +244,10 @@ async fn run(cli: Cli) -> Result<()> {
                 x2rock::play::Start {
                     from_start,
                     track,
-                    song: song.as_deref(),
+                    song: song.as_deref().map(|id| x2rock::play::Song {
+                        id,
+                        title: song_title.as_deref().unwrap_or(id),
+                    }),
                     no_wait,
                 },
             )

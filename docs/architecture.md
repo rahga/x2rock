@@ -182,6 +182,8 @@ the body.
   (`ERROR_LOST_CONNECTION`, naming the service, track and `queueVersion`), and goes `IDLE` after five
   of them, 4.5 s in. A lone track takes 1 s, and its `IDLE` arrives before its error. Nothing in them
   says "subscription". So a queued play waits for one of its own rows to reach `PLAYING`.
+  A late error over music explains nothing later, and buffering out of a stop is a new attempt:
+  `proto::StandingError` holds those rules for the daemon and the deck.
 - **Liveness:** the player answers WebSocket Ping. The daemon pings every 30 s and treats 90 s of
   silence as a dead socket.
 - **`track.imageUrl` is served by the player** (`http://<ip>:1400/getaa?…`) and works directly as
@@ -863,6 +865,8 @@ The import has no `match` step, and `--dry-run` shows the records without keepin
    (`Enqueued::nth`): `FirstTrackNumberEnqueued` + N − 1, kept within `NumTracksAdded`. Checked on
    Guest TV, 2026-11-21: a Plex album appended behind three rows went in at 4-33 and `--track 3` played
    row 6, its third track (issue #26).
+   `--song` names that track by id as well; where the queue refuses the container, it is what plays,
+   alone.
 4. **Anything else** is enqueued with the service's cdudn, and a refusal falls back to the stream.
    A refusal is the whole sequence (add, point the group at the queue, seek, play): a row accepted
    and then refused at play is taken back out (`not_queue_material`). The fallback runs only in that

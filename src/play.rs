@@ -116,10 +116,9 @@ pub async fn play_item(
     }
     // A chapter asked for by number is a place to start, so it is not resumed.
     if !start.from_start && start.track.is_none() && kind.is_some_and(is_resumable) {
-        return play_resumed(session, room, service, token, id, title, start.no_wait).await;
+        return play_resumed(session, room, service, token, id, title, start).await;
     }
-    let how = Enqueue::Play(start);
-    play_one(session, room, service, token, kind, id, title, how).await
+    play_one(session, room, service, token, kind, id, title, start).await
 }
 
 /// Whether a kind is something the service keeps the listener's place in, so
@@ -142,7 +141,7 @@ pub async fn play_resumed(
     token: Option<&sonos::smapi::Token>,
     id: &str,
     title: &str,
-    no_wait: bool,
+    start: Start<'_>,
 ) -> Result<()> {
     let mut refreshed = None;
     let (resume, first) = sonos::smapi::resume_point(service, token, id, &mut refreshed)
@@ -167,10 +166,7 @@ pub async fn play_resumed(
         Some("track"),
         &chapter,
         title,
-        Enqueue::Play(Start {
-            no_wait,
-            ..Start::default()
-        }),
+        start,
     )
     .await?;
     if offset == 0 {
@@ -204,8 +200,9 @@ pub async fn play_resumed(
 }
 
 /// One playable leaf - a track, a stream, a radio program - by whichever route
-/// takes it: the queue, the room's own source, a stream, `loadContent`. `how`
-/// is [`Enqueue::Play`], whose [`Start`] can be further into a container.
+/// takes it: the queue, the room's own source, a stream, `loadContent`. Or an
+/// album or playlist from `start`'s track; where the queue will not have it,
+/// [`Start::song`] is played by itself, since nothing else holds more than one.
 #[allow(clippy::too_many_arguments)]
 pub async fn play_one(
     session: &session::Session,
@@ -215,7 +212,7 @@ pub async fn play_one(
     kind: Option<&str>,
     id: &str,
     title: &str,
-    how: Enqueue<'_>,
+    start: Start<'_>,
 ) -> Result<()> {
     // A stream is never queue material, and a service with no type in the
     // player's list has no cdudn to build - `SA_RINCONNone` is not an account.
@@ -232,10 +229,7 @@ pub async fn play_one(
     let program = kind.is_some_and(sonos::smapi::is_program);
     // Only the queue can start a container further in. The fallbacks below
     // play it from its first track, which is not what was asked for.
-    let further_in = match how {
-        Enqueue::Play(start) => start.track.filter(|n| *n > 1),
-        _ => None,
-    };
+    let further_in = start.track.filter(|n| *n > 1);
     let naming = Naming::of(service, token).filter(|_| !streamish);
     if let (Some(n), None) = (further_in, &naming) {
         bail!(
@@ -247,14 +241,33 @@ pub async fn play_one(
     let mut upnp_off = false;
     if let Some(naming) = naming {
         let first = match program {
-            true => play_radio(session, room, service, &naming, id, title).await,
-            false => enqueue_item(session, room, service, &naming, id, title, kind, how).await,
+            true => play_radio(session, room, service, &naming, id, title, start.no_wait).await,
+            false => {
+                let how = Enqueue::Play(start);
+                enqueue_item(session, room, service, &naming, id, title, kind, how).await
+            }
         };
         match first {
             Ok(()) => return Ok(()),
             // Only a refusal earns the fallback. An unreachable coordinator is
             // not the item's fault and the stream session cannot fix it.
             Err(e) if is_refusal(&e) => {
+                if let Some(song) = start.song {
+                    eprintln!(
+                        "x2rock: {title:?} {} ({e:#}); playing {:?} by itself",
+                        refusal_was(&e),
+                        song.title
+                    );
+                    let alone = Start {
+                        no_wait: start.no_wait,
+                        ..Start::default()
+                    };
+                    let (kind, id, title) = (Some("track"), song.id, song.title);
+                    return Box::pin(play_one(
+                        session, room, service, token, kind, id, title, alone,
+                    ))
+                    .await;
+                }
                 if let Some(n) = further_in {
                     return Err(e.context(format!(
                         "{title:?} would not go in the queue, so it cannot start at track {n}"
@@ -286,7 +299,8 @@ pub async fn play_one(
 }
 
 /// A service's radio program as the room's own source - see
-/// `bookmarks::radio_uri` - and played, confirmed the way a resume is.
+/// `bookmarks::radio_uri` - and played, confirmed the way a resume is unless
+/// `no_wait`.
 pub async fn play_radio(
     session: &session::Session,
     room: Option<&str>,
@@ -294,6 +308,7 @@ pub async fn play_radio(
     naming: &Naming,
     id: &str,
     title: &str,
+    no_wait: bool,
 ) -> Result<()> {
     let target = session::target(&session.groups, room)?;
     let player = session::coordinator(session, &target).await?;
@@ -303,8 +318,22 @@ pub async fn play_radio(
         &bookmarks::radio_didl(id, title, &naming.cdudn),
     )
     .await?;
-    play_confirmed(&player, &upnp, &target.group_id, &target.name).await?;
-    println!("{} — {title} on {}", target.name, service.name);
+    let started = match no_wait {
+        true => {
+            press_play(&player, &upnp, &target.group_id, &target.name).await?;
+            QueueStart::Starting
+        }
+        false => {
+            play_confirmed(&player, &upnp, &target.group_id, &target.name).await?;
+            QueueStart::Playing
+        }
+    };
+    println!(
+        "{} — {title} on {}{}",
+        target.name,
+        service.name,
+        started.suffix()
+    );
     Ok(())
 }
 
@@ -451,12 +480,20 @@ pub struct Start<'a> {
     pub track: Option<u32>,
     /// That track's own id. The number counts the service's listing and the
     /// player makes its own when it expands the container, so where the two
-    /// part it is the id that says which song was meant.
-    pub song: Option<&'a str>,
+    /// part it is the id that says which song was meant. It is also what plays,
+    /// alone, where the container will not go in the queue.
+    pub song: Option<Song<'a>>,
     /// Return once the player has accepted the play, without waiting to see
     /// it. For a caller that hears of a failure another way, or that would hold
     /// other work up.
     pub no_wait: bool,
+}
+
+/// A track inside the album or playlist being played.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Song<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
 }
 
 /// One row of a `search` or `browse` listing, 1-based, and what to do with it.
@@ -486,10 +523,10 @@ pub async fn enqueue_and_play(
     let mut row = queued.nth(start.track.unwrap_or(1));
     if let Some(song) = start.song.filter(|_| queued.added > 1) {
         // Best effort: a queue that cannot be read leaves the number standing.
-        let found = upnp.row_of(song, row, &queued).await;
+        let found = upnp.row_of(song.id, row, &queued).await;
         row = found.ok().flatten().unwrap_or(row);
     }
-    match start_queued(session, target, upnp, row).await {
+    match start_queued(session, target, upnp, row, start.no_wait).await {
         Ok(_) if start.no_wait => Ok(QueueStart::Starting),
         Ok((coordinator, events)) => {
             let rows = queued.first..queued.first + queued.added.max(1);
@@ -571,6 +608,7 @@ async fn start_queued(
     target: &Target,
     upnp: &Upnp,
     row: u32,
+    no_wait: bool,
 ) -> Result<(Connection, Events)> {
     if !upnp.playing_from_queue().await? {
         upnp.use_queue(&target.coordinator_id).await?;
@@ -579,9 +617,11 @@ async fn start_queued(
     let events = coordinator.events();
     // Best effort: with no events the watch still reads the state once, and a
     // refusal here is no verdict on the content.
-    let _ = coordinator
-        .subscribe_group("playback:1", &target.group_id)
-        .await;
+    if !no_wait {
+        let _ = coordinator
+            .subscribe_group("playback:1", &target.group_id)
+            .await;
+    }
     upnp.seek_track(row).await?;
     coordinator.playback(&target.group_id, "play").await?;
     Ok((coordinator, events))
@@ -620,7 +660,7 @@ async fn watch_queued(
     rows: std::ops::Range<u32>,
 ) -> Result<QueueStart> {
     use tokio::sync::broadcast::error::RecvError;
-    let mut watch = QueueWatch::new(rows.clone());
+    let mut watch = QueueWatch::new(rows);
     let deadline = tokio::time::Instant::now() + STREAM_START;
     let mut verdict = None;
     while verdict.is_none() {
@@ -734,7 +774,7 @@ impl QueueWatch {
         match self.state.as_deref() {
             Some("PLAYING") if self.on_rows() => Some(Heard::Playing),
             Some("BUFFERING") | None => None,
-            Some(_) => (self.reached && self.error.is_some()).then_some(Heard::Failed),
+            Some(_) => self.error.is_some().then_some(Heard::Failed),
         }
     }
 
@@ -1355,17 +1395,7 @@ pub async fn play_confirmed(
     // and the stream loader both follow.
     player.subscribe_group("playback:1", group).await?;
     let mut events = player.events();
-    // A dead source fails in one of two shapes: the player takes the play and
-    // raises a `playbackError` a beat later (an expired Amazon URL did), or it
-    // refuses the play outright with the same code (a URL that never loaded
-    // does). Both are "the room cannot play what it holds", and both must read
-    // as `playback_failed`, since that is what the resume waits for.
-    if let Err(e) = player.playback(group, "play").await {
-        return Err(match refused_play(&e) {
-            Some(error) => playback_failed(room, &error, upnp).await,
-            None => e,
-        });
-    }
+    press_play(player, upnp, group, room).await?;
 
     // A play on an already-playing room raises no transition event to wait for,
     // and an instant resume has often already landed by now: one status read
@@ -1407,6 +1437,22 @@ pub async fn play_confirmed(
     match player.playback_status(group).await?.state() {
         Some("IDLE") | Some("STOPPED") | None => Err(stayed_idle(room)),
         _ => Ok(()),
+    }
+}
+
+/// Ask a room to play. A dead source fails in one of two shapes: the player
+/// takes the play and raises a `playbackError` a beat later (an expired Amazon
+/// URL did), or it refuses the play outright with the same code (a URL that
+/// never loaded does). Both are "the room cannot play what it holds", and both
+/// must read as `playback_failed`, since that is what the resume waits for.
+/// This sees the second; [`play_confirmed`] waits for the first as well.
+async fn press_play(player: &Connection, upnp: &Upnp, group: &str, room: &str) -> Result<()> {
+    match player.playback(group, "play").await {
+        Ok(()) => Ok(()),
+        Err(e) => Err(match refused_play(&e) {
+            Some(error) => playback_failed(room, &error, upnp).await,
+            None => e,
+        }),
     }
 }
 

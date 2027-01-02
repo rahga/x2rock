@@ -510,8 +510,9 @@ pub enum Command {
     /// was played from, or the household's current one if that account is gone.
     Replay {
         query: String,
-        /// Return as soon as the room accepts a queued play, without waiting to
-        /// see it start.
+        /// Return as soon as the room accepts the play, without waiting to see
+        /// it start. An audiobook resuming partway, and an item only the room
+        /// itself can load, are waited for anyway.
         #[arg(long)]
         no_wait: bool,
     },
@@ -640,11 +641,17 @@ pub enum Command {
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         track: Option<u32>,
         /// With --track, that track's own id: it is found by this among the
-        /// tracks queued, in case the player numbers them differently.
+        /// tracks queued, in case the player numbers them differently. Where the
+        /// album or playlist will not go in the queue, this track plays alone.
         #[arg(long, value_name = "ID", requires = "track")]
         song: Option<String>,
+        /// With --song, what to call it if it plays alone.
+        #[arg(long, value_name = "NAME", requires = "song")]
+        song_title: Option<String>,
         /// Return as soon as the room accepts the play, without waiting to see
-        /// it start.
+        /// it start. Two are waited for anyway: an audiobook resuming partway,
+        /// which has to be playing before it can be moved there, and an item
+        /// that only `loadContent` plays, which has to be pressed until it does.
         #[arg(long)]
         no_wait: bool,
     },

@@ -1014,7 +1014,7 @@ fn spawn_wire(
                     )?;
                     let mut live = crate::model::GroupLive::default();
                     live.apply_playback(&playback, now);
-                    live.metadata = Some(metadata);
+                    live.apply_metadata(metadata);
                     live.volume = Some(volume);
                     let _ = pass.wire.send(WireUpdate::Group {
                         id: group.id.clone(),
@@ -1680,7 +1680,8 @@ fn apply(household: &mut Household, wiring: &Wiring, ip: IpAddr, event: &Event) 
                 "playback:1" => {
                     if let Some(error) = proto::playback_error(&event.body) {
                         eprintln!("x2rock-deck: playback failed: {error}");
-                        return Ok(false);
+                        live.failure.raised(error);
+                        return Ok(true);
                     }
                     let Ok(status) = proto::PlaybackStatus::deserialize(&event.body) else {
                         return Ok(false);
@@ -1691,7 +1692,7 @@ fn apply(household: &mut Household, wiring: &Wiring, ip: IpAddr, event: &Event) 
                     let Ok(status) = proto::MetadataStatus::deserialize(&event.body) else {
                         return Ok(false);
                     };
-                    live.metadata = Some(status);
+                    live.apply_metadata(status);
                 }
                 "sleepTimer:1" => live.apply_sleep(&event.body, now),
                 _ => {
